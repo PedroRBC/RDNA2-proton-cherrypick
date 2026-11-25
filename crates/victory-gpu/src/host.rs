@@ -2466,8 +2466,8 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it (retaining a COM ref).
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -2857,12 +2857,15 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 }
 
 /// A fence signal on a queue ([`Flight`]): goes behind the flights in the
-/// air, if there are any, and is set when they are settled. Whether it
-/// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+/// air, if there are any, and is set when they are settled. Returns `Ok(())`
+/// if queued, or `Err(fence)` if the caller should set the fence now.
+pub(crate) fn late_signal(
+    fence: crate::fence::FenceRef,
+    value: u64,
+) -> Result<(), crate::fence::FenceRef> {
     let mut line = line();
     if line.line.is_empty() && !line.settling {
-        return false;
+        return Err(fence);
     }
     line.line.push(Late::Signal(fence, value));
     LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
@@ -2871,7 +2874,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     // the helper thread for it.
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
-    true
+    Ok(())
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
@@ -3732,7 +3735,7 @@ impl Host {
                     relay_spent(5, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     relay_spent(5, telling)
                 }
             };
