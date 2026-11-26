@@ -55,6 +55,8 @@ impl Pool {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new()
                 .name(format!("{name}-{i}"))
+                // (Title write faults' exception frames land here too.)
+                .stack_size(16 << 20)
                 .spawn(move || pool.help());
         }
         pool
