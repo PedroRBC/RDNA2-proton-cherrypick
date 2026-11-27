@@ -165,6 +165,34 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings the title submitted that wait to be translated, in the order
+/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
+/// on; `0`: in the order their words came, as before). The submitting thread
+/// stands at the first of them; a list still being recorded can wait. (Taken
+/// under [`READY`]'s lock.)
+static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings moved ahead since the last line ([`hurry`]).
+static HURRIED: AtomicU64 = AtomicU64::new(0);
+
+fn urgent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_THIN_URGENT").as_deref() != Ok("0"))
+}
+
+/// The title submitted `recording`: if it waits among [`READY`], it is
+/// translated before them.
+fn hurry(recording: &Arc<Recording>) {
+    if !urgent_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
+        && let Some(r) = ready.remove(at)
+    {
+        held(&URGENT).push_back(r);
+        HURRIED.fetch_add(1, Relaxed);
+    }
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -333,6 +361,10 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
+                        // Submitted ones first ([`URGENT`], under the same lock).
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            break r;
+                        }
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
@@ -370,6 +402,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if let Some(r) = &front.recording {
+                hurry(r);
+            }
             front.recording.clone()
         })
         .collect()
@@ -385,12 +420,13 @@ pub(crate) fn line(frames: f64) {
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; submitted lists moved ahead (VICTORY_THIN_URGENT) {:.1}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        HURRIED.swap(0, Relaxed) as f64 / frames
     );
 }
 
