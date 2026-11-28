@@ -56,6 +56,8 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // `VICTORY_DPI_AWARE=1`: per-monitor DPI aware before any window exists.
+    victory_hle::modules::lifecycle::pixels_one_for_one();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;

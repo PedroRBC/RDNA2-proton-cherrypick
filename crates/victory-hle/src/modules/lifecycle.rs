@@ -21,6 +21,28 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+/// `VICTORY_DPI_AWARE=1` (off by default; Vertex b1952f92 has it on): the
+/// process is made per-monitor DPI aware (v2) before any window is
+/// created, so display scaling (125 %, 150 %) does not stretch the game's
+/// window or oversize its menus.
+pub fn pixels_one_for_one() {
+    if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
+        return;
+    }
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness,
+        SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: a process-wide opt-in before any window is made.
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } != 0 {
+        tracing::info!("process DPI awareness: per-monitor v2 (VICTORY_DPI_AWARE)");
+    } else {
+        // SAFETY: as above, the older call.
+        let _ = unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) };
+        tracing::info!("process DPI awareness: per-monitor (VICTORY_DPI_AWARE)");
+    }
+}
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
