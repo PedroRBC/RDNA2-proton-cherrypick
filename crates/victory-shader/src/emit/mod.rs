@@ -536,6 +536,33 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// [`emit`] with the same second tries as [`translate`] (first halves of
 /// interpolations as pairs, mask operations on numbers), for tools that
 /// run the stages themselves.
+/// Whether a pixel program's depth and stencil tests come before it runs
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12): not for one that
+/// exports depth, stencil, a sample mask or coverage, which the test needs.
+fn tests_before(io: &crate::native::StageIo, outputs: &[container::SigElement]) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
+    matches!(
+        io,
+        crate::native::StageIo::Ps { db_shader_control, .. }
+            if db_shader_control & DEPTH_BEFORE_SHADER != 0
+                && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
+    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
+}
+
+/// Whether every pixel program whose stage data asks for the depth and
+/// stencil tests before it runs is declared so on the host
+/// (ForceEarlyDepthStencil). Without it a host tests after any program that
+/// writes an unordered view, and what the test would have refused has
+/// written by then: the title's `PS_AlphaPrepass` put a window's depth and
+/// motion over the character in front of it, and the temporal passes smeared
+/// the character in the window's shape. `VICTORY_EARLY_DEPTH=0`: only the
+/// cell-window prepass, as before. Part of the shader cache's key.
+fn early_depth_everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
 pub fn emit_with_retries(
     c: &Container,
     native: &NativeProgram,
@@ -926,18 +953,13 @@ fn emit_program(
     };
     // The cell-window prepass must test depth before the shader runs.
     // With the late test, the pane is visible across the character's hair
-    // (VI-BR-PORT 34ceddaa and ed21d00d). Limit the change to that program.
+    // (VI-BR-PORT 34ceddaa and ed21d00d). `VICTORY_EARLY_DEPTH=0` limits the
+    // early test to that program, as before.
     const CELL_WINDOW_PREPASS: &str =
         "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
-    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
-    const DEPTH_OR_COVERAGE_EXPORT: u32 = 0b111 | 1 << 8;
-    let early_depth = matches!(
-        &native.io,
-        crate::native::StageIo::Ps { db_shader_control, .. }
-            if db_shader_control & DEPTH_BEFORE_SHADER != 0
-                && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
-    ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
-        && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    let early_depth = tests_before(&native.io, &outputs)
+        && (early_depth_everywhere()
+            || blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS);
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,
@@ -1315,6 +1337,100 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` becomes the entry's
+    /// ForceEarlyDepthStencil (bit 3 of its ShaderFlags), which dxil.dll,
+    /// where there is one, accepts. `0x1450` is the title's `PS_AlphaPrepass`
+    /// (tests first, kills, runs even if it colours nothing), `0x50` one that
+    /// kills and tests as the hardware likes.
+    #[test]
+    fn tests_before_the_program_are_declared() {
+        let el = |name: &str, kind| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: if kind == 16 { 4 } else { 1 },
+            usage: 15,
+            half: false,
+        };
+        let io = |db_shader_control| StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            patches: vec![],
+            formats: None,
+        };
+        let target = [el("SV_Target", 16)];
+        for (control, want) in [
+            (0x1450, true),
+            (0x1010, true),
+            (0x50, false),
+            (0x10, false),
+            (0x200, false),
+            (0x70, false),
+            // depth, stencil, mask or coverage exported: the test needs them
+            (0x1001, false),
+            (0x1004, false),
+            (0x1100, false),
+        ] {
+            assert_eq!(
+                super::tests_before(&io(control), &target),
+                want,
+                "{control:#x}"
+            );
+        }
+        // What the test is of comes out of the program.
+        for kind in [14, 17, 18, 19, 20] {
+            assert!(!super::tests_before(&io(0x1050), &[el("SV_Depth", kind)]));
+        }
+        assert!(!super::tests_before(&StageIo::None, &target));
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let flags_of = |control| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 2,
+                layout: vec![],
+                used: vec![],
+                io: io(control),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let osg1 = container::signature(&target, false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            out.dxil
+        };
+        assert_ne!(
+            flags_of(0x1450),
+            flags_of(0x50),
+            "the flag is in the module"
+        );
+        assert_eq!(
+            flags_of(0x10),
+            flags_of(0x50),
+            "and nothing else of the state is"
+        );
+    }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
     /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose
