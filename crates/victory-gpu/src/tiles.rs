@@ -156,7 +156,22 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         return None;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
+    // The fullest heap that still fits (an exact fit ends the search), so
+    // partly used heaps fill before a new one is made (AnyXboxX #316).
+    let mut found = None;
+    let mut best_free = HEAP_TILES + 1;
+    for (index, heap) in pool.iter().enumerate() {
+        let Some(heap) = heap else { continue };
+        let free = heap.free_tiles();
+        if free < count || free >= best_free {
+            continue;
+        }
+        found = Some(index);
+        best_free = free;
+        if free == count {
+            break;
+        }
+    }
     let index = match found {
         Some(index) => index,
         None => {
