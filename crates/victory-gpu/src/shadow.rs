@@ -101,6 +101,12 @@ struct Card {
 /// traced through).
 static CARD_SIDE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Bytes of two-sided copies whose side shaders see is in the card's own
+/// memory, held against [`two_sided`]'s limit. Given back when the copy goes:
+/// counted only up, every new arena went to the PC's memory once 4 GiB had
+/// been made over a session (AnyXboxX #549).
+static TWO_SIDED_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     [0, 1].map(|i| CARD_SIDE_BYTES[i].load(Ordering::Relaxed))
@@ -655,6 +661,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
         }
     }
 }
@@ -1762,21 +1769,20 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = 4294967296;
     let size = len.next_multiple_of(1 << 16);
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(size)?;
-    let on_card = if room && USED.fetch_add(size, Ordering::Relaxed) + size <= most {
+    let on_card = if room && TWO_SIDED_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size <= most {
         host.uav_buffer(size).or_else(|| {
-            USED.fetch_sub(size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
             None
         })
     } else {
         if room {
-            USED.fetch_sub(size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         }
         None
     };
