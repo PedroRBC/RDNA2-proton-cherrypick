@@ -894,7 +894,7 @@ mod tests {
     #[test]
     fn without_the_dll_the_titles_own_runs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).err().unwrap().contains(DLL));
+        assert!(load(dir.path(), false).err().unwrap().contains(DLL));
         assert!(!serving());
         let symbol = victory_pe::ImportSymbol::Name {
             hint: 0,
