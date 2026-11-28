@@ -20,9 +20,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 /// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
+/// bit 25 up), which the host rejects. The console's PRESENT is its own bit
+/// (0x10_0000, GDK gen9 header) where the host's is 0 (common) and
+/// 0x10_0000 an internal bit the host refuses.
 pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
+    const CONSOLE_PRESENT: u32 = 0x10_0000;
+    state & 0x01ff_ffff & !CONSOLE_PRESENT
 }
 
 /// A console state as a host texture state: PC bits only, and none of the
@@ -1061,6 +1064,16 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// The console's PRESENT bit is the host's PRESENT (0); its other bits
+    /// are the host's, and its compression hints are dropped.
+    #[test]
+    fn console_states_as_host_states() {
+        assert_eq!(super::pc_state(0x10_0000), 0);
+        assert_eq!(super::pc_state(0x10_0000 | 0x80), 0x80);
+        assert_eq!(super::pc_state(0x40_0000 | 0x0200_0000), 0x40_0000);
+        assert_eq!(super::texture_state(0x10_0000 | 0x1 | 0x4), 0x4);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
