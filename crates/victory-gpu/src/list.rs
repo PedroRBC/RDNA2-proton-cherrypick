@@ -1721,13 +1721,12 @@ impl Upload {
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size)
-        .ok()
-        .and_then(|s| s.checked_add(align))
-    else {
+/// `E_NOTIMPL` as a pointer). Both arguments are 32-bit in the gen9 header
+/// (`AllocateFromCommandAllocatorX`): the upper halves of their registers
+/// are not the caller's to set, so they are not read.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -2291,24 +2290,47 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
-/// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
-/// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+/// 64 bits: done when the list has run, as the GPU would. The flags are the
+/// gen9 header's bottom-of-pipe write flags (`d3d12_xs.h`,
+/// `D3D12XBOX_WRITE_VALUE_BOP_FLAGS`): 1 writes the GPU timestamp instead of
+/// the value, 2 the system timestamp, in both widths (the 32-bit form keeps
+/// the low half).
+extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, flags: u32) {
+    let what = if timestamps32() {
+        bop_written(u64::from(value), flags)
+    } else {
+        Written::Value(u64::from(value))
+    };
+    defer_write(this, address, what, 4);
+    if let Written::Value(value) = what {
+        value_written(this, address, value);
+    }
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    const GPU_TIMESTAMP: u32 = 1;
-    const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
-        GPU_TIMESTAMP => Written::GpuTimestamp,
-        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
-        _ => Written::Value(value),
-    };
+    let what = bop_written(value, flags);
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
     }
+}
+
+/// What a bottom-of-pipe write with `flags` stores.
+fn bop_written(value: u64, flags: u32) -> Written {
+    const GPU_TIMESTAMP: u32 = 1;
+    const SYSTEM_TIMESTAMP: u32 = 2;
+    match flags {
+        GPU_TIMESTAMP => Written::GpuTimestamp,
+        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
+        _ => Written::Value(value),
+    }
+}
+
+/// Whether 32-bit bottom-of-pipe writes honour the timestamp flags as the
+/// 64-bit ones do (`VICTORY_WRITE32_TIMESTAMPS`, on; `0`: they store the
+/// value argument, as before, whatever the flags say).
+fn timestamps32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WRITE32_TIMESTAMPS").as_deref() != Ok("0"))
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
@@ -2550,6 +2572,17 @@ mod tests {
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
         );
+        // The arguments are 32-bit: what the caller leaves in the upper
+        // halves of the registers is not read.
+        #[cfg(target_arch = "x86_64")]
+        {
+            type Wide = extern "system" fn(This, u64, u64) -> *mut u8;
+            // SAFETY: the same calling convention; on x86-64 the 32-bit
+            // arguments are the low halves of the registers passed.
+            let wide: Wide = unsafe { std::mem::transmute(allocate_upload as *const ()) };
+            let p = wide(list, 0xdead_beef_0000_0028, 0x1234_5678_0000_0100);
+            assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+        }
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(
@@ -2561,6 +2594,27 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// Bottom-of-pipe writes with a timestamp flag store a timestamp in
+    /// both widths, not the value argument; without a flag, the value.
+    #[test]
+    fn bottom_of_pipe_writes_honour_the_timestamp_flags() {
+        const SENTINEL: u32 = 0x5eed_f00d;
+        let null = std::ptr::null();
+        let mut word = 0u32;
+        write32(null, (&raw mut word) as u64, SENTINEL, 0, 0);
+        assert_eq!(word, SENTINEL);
+        for flags in [1, 2] {
+            word = 0;
+            write32(null, (&raw mut word) as u64, SENTINEL, 0, flags);
+            assert_ne!(word, SENTINEL, "flags {flags}");
+        }
+        let mut wide = 0u64;
+        write64(null, (&raw mut wide) as u64, u64::from(SENTINEL), 0, 2);
+        assert_ne!(wide, u64::from(SENTINEL));
+        // Unknown flags store the value.
+        assert!(matches!(bop_written(7, 3), Written::Value(7)));
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
