@@ -13,6 +13,12 @@
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
 //! values, the resource descriptions, the context. Only the upscaler: other
 //! effects (frame generation) are refused.
+//!
+//! `VICTORY_FIDELITYFX_FRAMEGEN=1` (ported from VIctory-BigCheese): the
+//! runtime generates frames itself from the upscale's depth and motion
+//! vectors (`victory_gpu::external::use_frame_generation`). Without a 4K FSR
+//! profile it serves the title's own upscale too, with the best upscaler the
+//! DLL offers for the host GPU (FSR 4.1, else FSR 3).
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -157,6 +163,7 @@ struct Host {
     dispatch: Call,
     device: ID3D12Device,
     provider_id: u64,
+    provider_name: String,
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -232,11 +239,42 @@ macro_rules! once {
 
 /// Select the PC provider before the title's import registry is initialized.
 pub fn use_host_dir(dir: &Path) -> Result<(), String> {
-    let (host, version) = load(dir)?;
+    serve(dir, false)?;
+    frame_generation(dir);
+    Ok(())
+}
+
+/// Whether `VICTORY_FIDELITYFX_FRAMEGEN=1` asks for the runtime's own frame
+/// generation.
+pub fn frame_generation_requested() -> bool {
+    std::env::var("VICTORY_FIDELITYFX_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Frame generation without a 4K FSR profile: the title's upscale is served
+/// by the host's (FSR 4.1 if offered, else FSR 3), for its depth and motion
+/// vectors. Select before the title's import registry is initialized.
+pub fn use_host_dir_for_frame_generation(dir: &Path) -> Result<(), String> {
+    serve(dir, true)?;
+    frame_generation(dir);
+    Ok(())
+}
+
+fn serve(dir: &Path, any: bool) -> Result<(), String> {
+    let (host, version) = load(dir, any)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
+}
+
+fn frame_generation(dir: &Path) {
+    if !frame_generation_requested() {
+        return;
+    }
+    match victory_gpu::external::use_frame_generation(dir) {
+        Ok(dll) => tracing::info!(dll, "FidelityFX: frame generation on the title's upscaled frames"),
+        Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+    }
 }
 
 /// Whether the host's FidelityFX serves the title's.
@@ -244,7 +282,7 @@ pub(crate) fn serving() -> bool {
     HOST.get().is_some()
 }
 
-fn load(dir: &Path) -> Result<(Host, String), String> {
+fn load(dir: &Path, any: bool) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -276,7 +314,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device)?;
+    let (provider_id, version) = select_version(query, &device, any)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -288,6 +326,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             _library: library,
             device,
             provider_id,
+            provider_name: version.clone(),
         }
     };
     Ok((host, version))
@@ -298,8 +337,9 @@ fn is_fsr_4_1(name: &str) -> bool {
         .is_some_and(|patch| patch.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// The SDK supplies the version id to put in the context creation chain.
-fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+/// The SDK supplies the version id to put in the context creation chain:
+/// FSR 4.1's; with `any`, else the first FSR 3 one (cards before RX 9000).
+fn select_version(query_fn: Call, device: &ID3D12Device, any: bool) -> Result<(u64, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -330,32 +370,33 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "upscaler version names could not be queried (code {code})"
         ));
     }
-    let mut available = Vec::new();
-    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
-        if !name.is_null() {
-            // SAFETY: NUL-terminated name owned by the SDK.
-            let name = unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned();
-            if is_fsr_4_1(&name) {
-                return Ok((id, name));
-            }
-            available.push((id, name));
-        }
-    }
-    // VICTORY_FIDELITYFX_HOST=1 (the title's own profile): the newest the
-    // adapter offers when it has no 4.1 (FSR 3.1 before RDNA 4).
-    if std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1")
-        && let Some((id, name)) = available.first().cloned()
-    {
-        tracing::warn!(%name, "FidelityFX: no FSR 4.1 provider for this adapter; the newest it offers serves the title");
-        return Ok((id, name));
-    }
-    let names: Vec<_> = available.into_iter().map(|(_, name)| name).collect();
-    Err(format!(
-        "no FSR 4.1 provider for this adapter (available: {})",
-        names.join(", ")
-    ))
+    let available: Vec<(u64, String)> = ids
+        .into_iter()
+        .zip(names)
+        .take(count as usize)
+        .filter(|(_, name)| !name.is_null())
+        // SAFETY: NUL-terminated names owned by the SDK.
+        .map(|(id, name)| (id, unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()))
+        .collect();
+    pick_version(&available, any).ok_or_else(|| {
+        let names: Vec<&str> = available.iter().map(|(_, n)| n.as_str()).collect();
+        format!(
+            "no FSR 4.1{} provider for this adapter (available: {})",
+            if any { " or FSR 3" } else { "" },
+            names.join(", ")
+        )
+    })
+}
+
+fn pick_version(available: &[(u64, String)], any: bool) -> Option<(u64, String)> {
+    available
+        .iter()
+        .find(|(_, n)| is_fsr_4_1(n))
+        .or_else(|| any.then(|| available.iter().find(|(_, n)| n.starts_with("3."))).flatten())
+        // VICTORY_FIDELITYFX_HOST=1 (the title's own profile): the newest the
+        // adapter offers when it has no 4.1 (FSR 3.1 before RDNA 4).
+        .or_else(|| std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1").then(|| available.first()).flatten())
+        .cloned()
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -449,11 +490,15 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
-    if query_code != OK || version.id != host.provider_id || name.is_none() {
+    if query_code != OK
+        || version.id != host.provider_id
+        || name.as_deref() != Some(host.provider_name.as_str())
+    {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the one requested"
+            requested = host.provider_name,
+            "FidelityFX created a different provider than the requested one"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };
@@ -645,6 +690,8 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    // Depth and motion as the title names them, for frame generation.
+    let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -705,6 +752,14 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        let (depth, motion) = (title.resources[1].resource, title.resources[2].resource);
+        if victory_gpu::external::frame_generation() && !depth.is_null() && !motion.is_null() {
+            list.frame_generation_inputs(
+                depth.cast::<Object>(),
+                motion.cast::<Object>(),
+                frame_inputs(&title, ctx.creation.description.flags),
+            );
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -718,6 +773,25 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// What frame generation needs of an upscaling (`settings` in the order of
+/// `ffxDispatchDescUpscale`: sharpening, sharpness, frame time,
+/// pre-exposure, reset, camera near, far, field of view, metres per unit,
+/// flags) and its context's creation `flags`.
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -831,6 +905,34 @@ mod tests {
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
             None
         );
+    }
+
+    #[test]
+    fn frame_generation_takes_fsr_3_only_when_asked() {
+        let offered = [(1, String::from("4.0.2")), (2, String::from("3.1.5"))];
+        assert_eq!(pick_version(&offered, false), None);
+        assert_eq!(pick_version(&offered, true), Some((2, String::from("3.1.5"))));
+        let with_41 = [(2, String::from("3.1.5")), (3, String::from("4.1.0"))];
+        assert_eq!(pick_version(&with_41, true), Some((3, String::from("4.1.0"))));
+    }
+
+    #[test]
+    fn frame_generation_reads_the_upscales_constants() {
+        let mut d: DispatchUpscale = unsafe { std::mem::zeroed() };
+        d.render_size = [1280, 720];
+        d.jitter = [0.25, -0.5];
+        d.motion_scale = [1280.0, 720.0];
+        d.settings[2] = 16.5f32.to_bits();
+        d.settings[4] = 1;
+        d.settings[5] = 0.1f32.to_bits();
+        d.settings[8] = 1.0f32.to_bits();
+        let f = frame_inputs(&d, 0b110);
+        assert_eq!(f.render, [1280, 720]);
+        assert_eq!(f.jitter, [0.25, -0.5]);
+        assert_eq!(f.frame_time_ms, 16.5);
+        assert!(f.reset);
+        assert_eq!(f.camera, [0.1, 0.0, 0.0, 1.0]);
+        assert_eq!(f.flags, 0b110);
     }
 
     #[test]

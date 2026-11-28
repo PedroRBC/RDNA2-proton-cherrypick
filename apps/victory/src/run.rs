@@ -101,6 +101,18 @@ pub fn run(
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading the PC upscaler from {}", dir.display()))?;
         }
+        // `VICTORY_FIDELITYFX_FRAMEGEN=1`: the host's FidelityFX serves the
+        // title's upscale for the runtime's frame generation (off without).
+        if victory_hle::modules::fidelityfx::frame_generation_requested() {
+            match cfg.fidelityfx_dir.as_deref() {
+                Some(dir) => {
+                    if let Err(why) = victory_hle::modules::fidelityfx::use_host_dir_for_frame_generation(dir) {
+                        tracing::warn!(folder = %dir.display(), "FidelityFX frame generation: {why}; off, the title's own upscaler runs");
+                    }
+                }
+                None => tracing::warn!("VICTORY_FIDELITYFX_FRAMEGEN=1 without VICTORY_FIDELITYFX_DIR: frame generation off"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

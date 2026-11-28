@@ -30,8 +30,21 @@ export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dx
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
-export DISABLE_LSFGVK=1
-unset MLFG_UPGRADE FSR_FG_WATERMARK || true
+# FG=1 (in the environment): lsfg-vk's frame generation, with a profile for victory.exe in
+# ~/.config/lsfg-vk/conf.toml (Lossless Scaling's Vulkan layer; the runtime has none of its own here).
+[ "${FG:-0}" = 1 ] || export DISABLE_LSFGVK=1
+unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FFX_FG VICTORY_FFX_FG_DIR MLFG_UPGRADE FSR_FG_WATERMARK || true
+# FFX_FG=1 (in the environment): the runtime's own FSR 3 frame generation from the title's depth
+# and motion vectors; the title's upscale is then FidelityFX 2.4's on the host (FSR 3 on RDNA 2).
+# FFX_DIR names the folder with the three DLLs. F7 pauses it.
+if [ "${FFX_FG:-0}" = 1 ]; then
+  ffx=${FFX_DIR:-$root/deps/ffx}
+  if [ -f "$ffx/amd_fidelityfx_framegeneration_dx12.dll" ]; then
+    export VICTORY_FIDELITYFX_DIR=$(win "$ffx") VICTORY_FIDELITYFX_FRAMEGEN=1
+  else
+    echo "FFX_FG=1: no amd_fidelityfx_framegeneration_dx12.dll in $ffx"; exit 1
+  fi
+fi
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
