@@ -4,6 +4,11 @@
 //! `VICTORY_LOG=victory_loader=trace,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
 //! logs info and above whatever the filter asks for.
+//!
+//! Colour codes are written only when stderr is a terminal: a log sent to
+//! a file or a pipe is plain text for the tools that read it.
+
+use std::io::IsTerminal;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -29,6 +34,7 @@ pub fn init(default_level: &str) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                .with_ansi(std::io::stderr().is_terminal())
                 .with_writer(std::io::stderr),
         )
         .try_init();
