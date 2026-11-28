@@ -90,6 +90,11 @@ case "${INPUT:-}" in coasting|legendary) export VICTORY_INPUT=$INPUT;; esac
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
+# NATIVE=1: the 3D scene at 1920x1080 itself (Series X, the title's own upscaler at scale 1.0).
+# RX 6700 XT + Ryzen 5 5600 with records on: ~20 fps, every texture shown, GPU ~95 % busy.
+if [ "${NATIVE:-0}" = 1 ]; then
+  export VICTORY_OUTPUT=${VICTORY_OUTPUT:-1920x1080} VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-1.0}
+fi
 # LEAVE_OUT=1 skips the decal heap's defrag (02384a60fda6f2d0) and heat haze (731a39171b568298);
 # LEAVE_OUT=all also the water's tiled light (5dc3b25986622949, 6f225b641c5b0708; open water loses
 # its turquoise). GPU work only; measured on legendary on this PC: 14.86 -> 16.41 (1), 16.55 (all).
