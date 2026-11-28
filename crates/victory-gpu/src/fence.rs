@@ -120,6 +120,71 @@ extern "system" fn completed_called(this: This) -> u64 {
     crate::timeline::polled(this as usize, value);
     value
 }
+/// Maximum time a blocking null-event fence wait will wait before giving up
+/// instead of hanging the title thread forever.
+#[cfg(windows)]
+const NULL_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(windows)]
+fn wait_null_event(
+    fence: &Fence,
+    value: u64,
+    mut waiters: std::sync::MutexGuard<'_, Vec<(u64, usize)>>,
+    timeout: std::time::Duration,
+) -> HRESULT {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    // SAFETY: a private, initially unsignaled event.
+    let handle = match unsafe { CreateEventW(None, false, false, None) } {
+        Ok(handle) => handle,
+        Err(error) => return error.code().0,
+    };
+    waiters.push((value, handle.0 as usize));
+    drop(waiters);
+    // A queued signal may follow work that has not been submitted or settled yet.
+    crate::queue::before_sync();
+    crate::host::settle_for_fence();
+    let deadline = std::time::Instant::now() + timeout;
+    let result = loop {
+        // A direct write to the exposed fence word or settle_for_fence() may already have reached value.
+        if fence.value.load(Ordering::Acquire) >= value {
+            break S_OK;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            tracing::warn!(value, "blocking fence wait timed out");
+            break E_NOTIMPL;
+        }
+        let ms = (deadline - now).as_millis().min(10) as u32;
+        // SAFETY: this call owns the event until it unregisters the waiter.
+        match unsafe { WaitForSingleObject(handle, ms.max(1)) } {
+            WAIT_OBJECT_0 => break S_OK,
+            WAIT_TIMEOUT => {
+                if fence.value.load(Ordering::Acquire) >= value {
+                    break S_OK;
+                }
+                crate::queue::line_moved();
+            }
+            _ => break windows::core::Error::from_thread().code().0,
+        }
+    };
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    waiters.retain(|&(_, pending)| pending != handle.0 as usize);
+    // SAFETY: no signal can still use this event after unregistering it.
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+/// Whether a wait for a fence value with no event blocks until the value
+/// (at most [`NULL_EVENT_TIMEOUT`]) instead of failing with `E_NOTIMPL`
+/// (`VICTORY_NULL_EVENT_WAIT=1`, off; AnyXboxX #314).
+#[cfg(windows)]
+fn null_event_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_EVENT_WAIT").is_some_and(|v| v == "1"))
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,6 +197,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
+        #[cfg(windows)]
+        if null_event_wait() {
+            return wait_null_event(fence, value, waiters, NULL_EVENT_TIMEOUT);
+        }
         // The signal may be behind submissions on the card
         // (`crate::host::Flight`): they are settled, which sets it.
         #[cfg(windows)]
