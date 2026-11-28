@@ -104,8 +104,67 @@ fn book() -> Option<&'static Recorder> {
     .as_ref()
 }
 
+/// Title pipelines created in this run.
+static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether this run only writes the title's pipelines down and ends
+/// (`VICTORY_PREPARE=1`, with `VICTORY_PIPELINE_BOOK=1`; HotScarlett
+/// 11e021bc): the title boots and creates its pipelines while it loads
+/// (some 84,000 within its first minute); once no new one came for
+/// [`PREPARE_QUIET`] the book is written and the process ends, so that
+/// `victory warm` can make them all before the first real start. No other
+/// process is started here.
+pub fn preparing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PREPARE").is_some_and(|v| v == "1"))
+}
+
+/// How long no new title pipeline means the title has made them all, and the
+/// fewest it must have made by then (fewer: it is still starting).
+const PREPARE_QUIET: std::time::Duration = std::time::Duration::from_secs(20);
+const PREPARE_FEWEST: u64 = 10_000;
+/// The longest a preparing run may take; it ends then with what it has.
+const PREPARE_LONGEST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn prepare_watch() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-prepare".into()).spawn(|| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let began = std::time::Instant::now();
+            let (mut seen, mut since) = (0, std::time::Instant::now());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = CREATED.load(Relaxed);
+                if now != seen {
+                    (seen, since) = (now, std::time::Instant::now());
+                }
+                let quiet = since.elapsed() >= PREPARE_QUIET && seen >= PREPARE_FEWEST;
+                let late = began.elapsed() >= PREPARE_LONGEST;
+                if quiet || late {
+                    flush();
+                    let line = format!(
+                        "prepare: the title created {seen} pipelines{}; the game closes now (VICTORY_PREPARE)",
+                        if late { ", stopped at the time limit" } else { "" }
+                    );
+                    tracing::info!("{line}");
+                    println!("{line}");
+                    std::process::exit(if quiet { 0 } else { 3 });
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "prepare: no watcher; the run goes on as a normal one");
+        }
+    });
+}
+
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+    CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if preparing() {
+        prepare_watch();
+    }
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
