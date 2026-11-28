@@ -412,9 +412,14 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
-        crate::port_descriptors::let_go(self.start);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+            crate::port_descriptors::let_go(self.start);
+        }
+        // Out of the list, no round or mirror finds this heap's cells any more: they are
+        // given back outside the lock.
+        crate::records::release_heap(&self.named);
     }
 }
 
