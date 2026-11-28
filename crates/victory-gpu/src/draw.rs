@@ -4114,6 +4114,12 @@ impl State {
                 };
             }
         }
+        // A zero count runs no group: not handed to the driver
+        // (`crate::indirect::launch_guard`).
+        if (x == 0 || y == 0 || z == 0) && crate::indirect::launch_guard() {
+            once!(groups = ?[x, y, z], "a dispatch with a zero group count not sent (VICTORY_LAUNCH_GUARD=0 sends it)");
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
@@ -4819,16 +4825,20 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    #[cfg(feature = "diagnostics")]
-                    let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        self.tiled(list, p, false, false, None);
+                    // A zero count runs no group: not handed to the driver
+                    // (`crate::indirect::launch_guard`).
+                    if x > 0 || !crate::indirect::launch_guard() {
+                        // SAFETY: an open list with everything set.
+                        #[cfg(feature = "diagnostics")]
+                        let _sample = crate::host::rtstamps::sample(|| &list.list, "game: mesh");
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                            self.tiled(list, p, false, false, None);
+                        }
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                        #[cfg(feature = "diagnostics")]
+                        drop(_sample);
                     }
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    drop(_sample);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true

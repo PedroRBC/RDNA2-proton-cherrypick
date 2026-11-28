@@ -138,6 +138,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
+        // A zero in one dimension runs nothing: with WHOLE (`launch_guard`)
+        // the record is written wholly empty.
+        if (WHOLE && (g.x == 0 || g.y == 0 || g.z == 0)) {
+            g = uint3(0, 0, 0);
+        }
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
@@ -152,6 +157,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (WHOLE && (g.x == 0 || g.y == 0 || g.z == 0)) {
+            g = uint3(0, 0, 0);
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -315,15 +323,36 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// records a frame are refused.
 const REST: u32 = 1;
 
+/// Whether no dispatch or mesh dispatch with a zero group count reaches the
+/// driver (`VICTORY_LAUNCH_GUARD`, on unless 0; after
+/// kcdev1/victory-linux-native 06a25dc1): the clamps write an indirect
+/// record with a zero in one dimension wholly empty (`WHOLE`), and the
+/// title's direct launches with a zero count are not recorded
+/// (`crate::draw`). D3D12 runs no group for any of them, so this changes
+/// only what the driver is handed: a compute launch with a zero dimension
+/// beside one that was not faulted the card there (NVIDIA Xid 13,
+/// `SKEDCHECK16_CTA_THREAD_DIMENSION_ZERO`, Series X).
+pub(crate) fn launch_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LAUNCH_GUARD").as_deref() != Ok("0");
+        if !on {
+            tracing::info!("launches with a zero group count reach the driver (VICTORY_LAUNCH_GUARD=0)");
+        }
+        on
+    })
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let parallel = true;
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define WHOLE {}\n{source}",
         widest(amd(device)),
         REST,
-        u8::from(parallel)
+        u8::from(parallel),
+        u32::from(launch_guard())
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;

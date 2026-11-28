@@ -85,6 +85,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
             }
+            if (WHOLE && (g.x == 0 || g.y == 0 || g.z == 0)) {
+                g = uint3(0, 0, 0);
+            }
             cost = g.x * g.y * g.z * 64u;
             record[0] = g.x;
             record[1] = g.y;
@@ -98,6 +101,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             asked = record[0];
             record[1] = min(record[1], 1u);
             record[2] = min(record[2], 1u);
+            if (WHOLE && (record[0] == 0 || record[1] == 0 || record[2] == 0)) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
