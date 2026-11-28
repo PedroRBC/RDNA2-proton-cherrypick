@@ -424,10 +424,13 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, and the console's unbounded samplers, sized as samplers).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
 }
+
+/// The console's heap type 4: samplers without a size limit (GDK gen9).
+const UNBOUNDED_SAMPLERS: u32 = 4;
 
 /// Device method.
 pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
@@ -1475,9 +1478,14 @@ pub(crate) extern "system" fn create_heap(
     out: *mut This,
 ) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
+    let Some(&(mut desc)) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if desc.kind == UNBOUNDED_SAMPLERS {
+        // Samplers whose border colours come from a short table: kept as
+        // a plain sampler heap.
+        desc.kind = SAMPLERS;
+    }
     let Some(size) = increment(desc.kind).map(|i| u64::from(i) * u64::from(desc.count.max(1)))
     else {
         return E_INVALIDARG;
