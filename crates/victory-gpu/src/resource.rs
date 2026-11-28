@@ -2269,6 +2269,24 @@ fn take_idle(
     Some(host)
 }
 
+/// The textures the idle sweep looks at next: from its cursor on, or from
+/// the start when nothing is left past the cursor (the last batch ended at
+/// the final address, or the rest were released; Vertex 898c40cb: the sweep
+/// never wrapped and idle copies stayed).
+fn sweep_batch(
+    all: &std::collections::BTreeSet<usize>,
+    from: usize,
+    limit: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let tail = all.range(from..);
+    let batch = if from != 0 && tail.clone().next().is_none() {
+        all.range(..)
+    } else {
+        tail
+    };
+    batch.take(limit).copied()
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2365,7 +2383,7 @@ pub(crate) fn let_go_idle() {
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let part = if idle_ms < 60_000 { usize::MAX } else { PART };
         let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-        for at in all.range(from..).take(part).copied() {
+        for at in sweep_batch(&all, from, part) {
             looked += 1;
             if part == PART {
                 FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
