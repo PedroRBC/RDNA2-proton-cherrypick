@@ -573,6 +573,14 @@ impl Canon {
         }
     }
 
+    /// Ends the claim `reclaim` made on a slot it frees. The count is BUSY, plus any
+    /// `hold` that read it before the claim ended, and those take themselves back:
+    /// subtracting BUSY keeps their count, where storing 0 would let their undo wrap
+    /// it to `u32::MAX` (the slot would then never be freed, nor held again).
+    fn unclaim(&self, slot: u32) {
+        self.refs[slot as usize].fetch_sub(BUSY, Release);
+    }
+
     fn reclaim(&self, most: u32, rest: u32, long: u32) {
         let end = self.next.load(Acquire).min(SLOTS);
         if end <= 1 || rest == u32::MAX {
@@ -625,11 +633,8 @@ impl Canon {
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
             self.host.mirror(slot, self.handle(slot), false);
-            self.refs[slot as usize].store(0, Release);
-            self.free
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(slot);
+            self.unclaim(slot);
+            self.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
             STATS[FREED].fetch_add(1, Relaxed);
         }
     }
