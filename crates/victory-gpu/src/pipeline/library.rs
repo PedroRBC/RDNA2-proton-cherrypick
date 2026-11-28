@@ -921,7 +921,31 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    used().as_ref().is_some_and(|s| s.contains(key))
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+        return true;
+    }
+    used().as_ref().is_some_and(|s| s.contains(key)) || extra_early().contains(key)
+}
+
+/// Keys of another list to start early too (`VICTORY_EARLY_EXTRA`: a file of
+/// pipeline keys, one to a line, such as VIctory-BigCheese's list of
+/// 370b9e56, b4450060 and 0e3de373; off unset). Read once and never saved
+/// into this cache's own list.
+fn extra_early() -> &'static HashSet<String> {
+    static EXTRA: OnceLock<HashSet<String>> = OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let Some(path) = std::env::var_os("VICTORY_EARLY_EXTRA") else { return HashSet::new() };
+        let set: HashSet<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        tracing::info!(pipelines = set.len(), path = %std::path::Path::new(&path).display(), "more title pipelines to start early (VICTORY_EARLY_EXTRA)");
+        set
+    })
 }
 
 fn order_file() -> &'static str {

@@ -47,6 +47,10 @@ if [ "${FFX_FG:-0}" = 1 ]; then
 fi
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
+# EARLY_EXTRA=1: also start the pipelines on VIctory-BigCheese's early list at their creation.
+if [ "${EARLY_EXTRA:-0}" = 1 ]; then
+  export VICTORY_EARLY_EXTRA=$(win "$root/config/early-pipelines.bigcheese.txt")
+fi
 # Re-apply user overrides from run.conf (so VICTORY_* settings in run.conf stick),
 # then apply explicit CLI VAR=value arguments on top.
 if [ -f "$root/run.conf" ]; then
