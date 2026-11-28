@@ -2421,8 +2421,8 @@ impl State {
                 }
             }
             if unshown || crate::um::cpu_ask(table, bytes, "record table") {
-                if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
-                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                if let Some(offset) = self.scan(list, c, group, table, None, compute) {
+                    made.push((group.slot, offset));
                     continue;
                 }
                 crate::host::fail(format_args!(
@@ -2438,23 +2438,17 @@ impl State {
             };
             crate::um::lazy::want(table as usize, group.max_dword as usize * 4 + 32);
             crate::um::heat(table, u64::from(group.max_dword) * 4 + 32);
-            made.push((
-                group.slot,
-                self.scan(list, c, group, table, direct as u32, compute),
-            ));
+            if let Some(offset) = self.scan(list, c, group, table, Some(direct as u32), compute) {
+                made.push((group.slot, offset));
+            }
         }
         made
     }
 
-    fn scan(
-        &mut self,
-        list: &HostList,
-        c: &'static crate::records::Canon,
-        group: &TableGroup,
-        table: u64,
-        direct: u32,
-        compute: bool,
-    ) -> u32 {
+    /// `direct`: the offset the card reads the table at in place; `None`: the table is read from a copy
+    /// made beside (`beside`) unless an earlier scan of it in this epoch is reused, which needs no copy.
+    /// `None` back: that copy could not be made.
+    fn scan(&mut self, list: &HostList, c: &'static crate::records::Canon, group: &TableGroup, table: u64, direct: Option<u32>, compute: bool) -> Option<u32> {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
         let key = (
@@ -2484,8 +2478,12 @@ impl State {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
-            return offset;
+            return Some(offset);
         }
+        let direct = match direct {
+            Some(direct) => direct,
+            None => self.beside(list, table, group.max_dword / 8 + 1, &[])?,
+        };
         self.counts[0] += 1;
         let mut uncovered: Few<u32, 8> = Few::default();
         let mut read_depth = false;
@@ -2604,7 +2602,7 @@ impl State {
         if once {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
-        offset
+        Some(offset)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
