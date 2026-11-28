@@ -1291,14 +1291,14 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
-                if last.hash == Some(hash) {
+                // A read of only zero-filled holes keeps the digest of the
+                // texels already staged (Vertex 26aeded1): it used to replace
+                // it, so the next read that found them detiled them again.
+                if last.hash == Some(hash) || read.iter().all(|&b| b == 0) {
                     return false;
                 }
                 last.hash = Some(hash);
                 last.print = print_of(read, Some(hash)).0;
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
                 self.detile(read);
                 true
             });
