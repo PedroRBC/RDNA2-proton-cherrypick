@@ -2947,15 +2947,35 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free
-                .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long
-                .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        // What the slots kept alive goes with them, under the lock so that
+        // no list takes a slot and keeps something new in it first
+        // (AnyXboxX #446: released tables pinned evicted memory).
+        let mut retired: Vec<ID3D12Resource> = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let mut given = 0u32;
+                for (offset, taken) in slots.iter_mut().enumerate() {
+                    if *taken {
+                        *taken = false;
+                        given += 1;
+                        if let Some(kept) = self.kept.get((first + offset as u32) as usize)
+                            && let Some(old) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            retired.push(old);
+                        }
+                    }
+                }
+                if given > 0 {
+                    self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        // A running submission may still read them through these slots.
+        for old in retired {
+            crate::host::retire_resource(old);
         }
     }
 
