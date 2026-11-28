@@ -91,9 +91,20 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept.
+/// At most this much is kept. `VICTORY_SEND_SPARE_MB=<n>` caps kept spare
+/// upload buffers in MiB (unset: 768 MiB).
 fn kept() -> u64 {
-    768 << 20
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(mb) = mb {
+            tracing::info!(mb, "send buffers: at most {mb} MiB kept spare (VICTORY_SEND_SPARE_MB)");
+        }
+        mb.map(|mb| mb << 20)
+    });
+    most.unwrap_or(768 << 20)
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
