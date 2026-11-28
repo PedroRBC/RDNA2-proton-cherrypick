@@ -808,6 +808,46 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Host barriers with one transition per resource (AnyXboxX #290, Vertex
+/// cd1d6f91). Whole-texture state tracking turns per-subresource
+/// transitions into whole-resource ones; D3D12 forbids two transitions of
+/// one subresource in one call and transitions to the state a resource is
+/// in. Several transitions of one resource become one, from the first
+/// state to the last; a round trip from and to unordered access becomes an
+/// unordered access wait on it, any other round trip is dropped.
+#[cfg(windows)]
+fn collapsed(translated: impl Iterator<Item = Barrier>) -> Vec<Barrier> {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let mut host: Vec<Barrier> = Vec::new();
+    for t in translated {
+        if t.kind == 0
+            && t.flags == 0
+            && let Some(existing) = host.iter_mut().find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
+        {
+            existing.last = t.last;
+            continue;
+        }
+        host.push(t);
+    }
+    let mut i = 0;
+    while i < host.len() {
+        let b = host[i];
+        if b.kind == 0 && b.flags == 0 && (b.second >> 32) as u32 == b.last as u32 {
+            if b.last as u32 == UNORDERED_ACCESS
+                && !host.iter().any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first))
+            {
+                host[i] = Barrier { kind: 2, flags: 0, first: b.first, second: 0, last: 0 };
+                i += 1;
+                continue;
+            }
+            host.remove(i);
+            continue;
+        }
+        i += 1;
+    }
+    host
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -819,10 +859,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host = collapsed(barriers.iter().filter_map(|b| host_barrier(list, b)));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
