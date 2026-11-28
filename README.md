@@ -154,6 +154,7 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_WIDE_COPY=1`, `VICTORY_WIDE_WORKERS=<n>`, `VICTORY_WIDE_CHUNK=<n>` | How large copies and refreshes spread over threads |
 | `VICTORY_SEND_SPARE_MB=<n>` | Spare send-buffer room |
 | `VICTORY_SHRINK_KEPT=1` | Give back room only a burst needed |
+| `VICTORY_LIST_RESETS_MOST=<n>` | Host lists reset *n* times (8 when the PC's shared GPU memory is over 80 %) are let go instead of pooled; for AMD's Windows driver |
 | `VICTORY_HOST_EARLY=1` | Make the host GPU before the title starts |
 | `VICTORY_HOIST_LOADS=1` | Hoist loop-invariant loads in shaders that write no memory |
 | `VICTORY_BIND_FILTER=1` | Skip root arguments the host list already holds |
