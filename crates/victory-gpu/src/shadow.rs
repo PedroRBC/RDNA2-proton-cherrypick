@@ -325,6 +325,11 @@ fn wide(jobs: Vec<Job>) {
     }
 }
 
+/// Runs `jobs` on the kept threads and on this one ([`wide`]).
+pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(jobs);
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
