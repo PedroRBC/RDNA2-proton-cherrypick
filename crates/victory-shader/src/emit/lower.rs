@@ -2008,6 +2008,26 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_SCC_EXACT=1`: `s_min_*` and `s_max_*` set SCC when src0 is the
+/// one chosen, and `s_lshl1-4_add_u32` when the sum passes 32 bits, as the
+/// ISA has it, not "the result is not zero" (belobug ae8967c3, via
+/// kcdev1/victory-linux-native f941f58e, where it is on). Off unless set,
+/// so cached translations stay valid; the shader cache keys on it when on.
+pub fn scc_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCC_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCC_EXACT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`scc_exact`], for its thread only.
+    pub(super) static TEST_SCC_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
@@ -9538,9 +9558,21 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                if !scc_exact() {
+                    (r, None)
+                } else {
+                    // SCC: the sum passes 32 bits, through bits shifted out
+                    // of src0 or the add's carry.
+                    let (rest, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                    let out = self.s.m.bin(c, Bin::LShr, a, rest);
+                    let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                    let carry = self.s.m.cmp(c, pred::IULT, r, t);
+                    (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, carry)))
+                }
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -9551,7 +9583,8 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC (`scc_exact`): src0 is the one chosen.
+                (self.s.m.select(c, t, a, b), scc_exact().then_some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -20922,5 +20955,62 @@ mod tests {
             0x7E04028B, 0xD5010001, 0x00120480, 0x34060082, 0xE0701000, 0x80020103, 0xBF810000,
         ];
         lower_cs(CNDMASK_SCALAR_CONST, [64, 1, 1], false).unwrap();
+    }
+
+    /// SOP2 `op sdst, src0, src1`.
+    const fn sop2(op: u8, sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | (op as u32) << 23 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    /// The SCC the SOP2 `op` leaves for `s20 = a`, `s21 = b`, stored to LDS
+    /// through `s_cselect_b32 s23, 1, 0`: the module folds constants, so
+    /// the program matches the one whose SCC is set to a known value
+    /// between the two (kcdev1/victory-linux-native f941f58e).
+    fn scc_after(op: u8, a: u32, b: u32) -> u32 {
+        let program = |then: u32| {
+            let mut words = vec![0xBE94_03FF, a, 0xBE95_03FF, b];
+            words.extend([sop2(op, 22, 20, 21), then, sop2(0x0A, 23, 129, 128)]);
+            // v_mov_b32 v1, s23; ds_write_b32 v0, v1
+            words.extend([0x7E02_0217, 0xD834_0000, 0x0000_0100, S_ENDPGM]);
+            lower_with(&words, vec![], vec![]).unwrap().dxil
+        };
+        let got = program(0xBF80_0000); // s_nop 0
+        // s_cmp_lg_u32 s20, s20 (SCC 0) or s_cmp_eq_u32 s20, s20 (SCC 1)
+        let stores = |k: u32| program(if k == 0 { 0xBF07_1414 } else { 0xBF06_1414 });
+        match (got == stores(0), got == stores(1)) {
+            (true, false) => 0,
+            (false, true) => 1,
+            _ => panic!("op {op:#x}({a:#x}, {b:#x}): SCC not a constant"),
+        }
+    }
+
+    fn check_scc(name: &str, op: u8, cases: &[(u32, u32, u32)]) {
+        for &(a, b, want) in cases {
+            assert_eq!(scc_after(op, a, b), want, "SCC after {name}({a:#010x}, {b:#010x})");
+        }
+    }
+
+    #[test]
+    fn s_min_and_s_max_set_scc_when_src0_is_chosen() {
+        let m1 = (-1i32) as u32;
+        super::TEST_SCC_EXACT.set(Some(true));
+        check_scc("s_min_i32", 0x06, &[(m1, 2, 1), (2, m1, 0), (4, 4, 0)]);
+        check_scc("s_min_u32", 0x07, &[(3, 5, 1), (5, 3, 0), (4, 4, 0)]);
+        check_scc("s_max_i32", 0x08, &[(2, m1, 1), (m1, 2, 0), (4, 4, 0)]);
+        check_scc("s_max_u32", 0x09, &[(5, 3, 1), (3, 5, 0), (4, 4, 0)]);
+        // Unset: "the result is not zero", as before.
+        super::TEST_SCC_EXACT.set(Some(false));
+        check_scc("s_min_u32", 0x07, &[(5, 3, 1), (0, 3, 0)]);
+        super::TEST_SCC_EXACT.set(None);
+    }
+
+    #[test]
+    fn s_lshl_add_sets_scc_on_unsigned_overflow() {
+        super::TEST_SCC_EXACT.set(Some(true));
+        check_scc("s_lshl1_add_u32", 0x2E, &[(1, 2, 0), (1, 0xFFFF_FFFD, 0), (1, 0xFFFF_FFFE, 1), (0x8000_0000, 0, 1)]);
+        check_scc("s_lshl4_add_u32", 0x31, &[(0x0FFF_FFFF, 0xF, 0), (0x0FFF_FFFF, 0x10, 1), (0x1000_0000, 0, 1)]);
+        super::TEST_SCC_EXACT.set(Some(false));
+        check_scc("s_lshl1_add_u32", 0x2E, &[(0x8000_0000, 0, 0), (1, 2, 1)]);
+        super::TEST_SCC_EXACT.set(None);
     }
 }
