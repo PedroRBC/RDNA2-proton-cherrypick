@@ -155,10 +155,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((file as usize, kept));
+    // Only the walls trace reads these: kept only for it, so files opened
+    // over a session do not pile up (AnyXboxX #421); an address used again
+    // names the newer file.
+    if walls_trace() != 0 {
+        let mut files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|f| f.0 != file as usize);
+        files.push((file as usize, kept));
+    }
     put(out, file)
 }
 
