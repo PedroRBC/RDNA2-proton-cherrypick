@@ -822,7 +822,9 @@ fn collapsed(translated: impl Iterator<Item = Barrier>) -> Vec<Barrier> {
     for t in translated {
         if t.kind == 0
             && t.flags == 0
-            && let Some(existing) = host.iter_mut().find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
+            && let Some(existing) = host
+                .iter_mut()
+                .find(|h| h.kind == 0 && h.flags == 0 && h.first == t.first)
         {
             existing.last = t.last;
             continue;
@@ -834,9 +836,17 @@ fn collapsed(translated: impl Iterator<Item = Barrier>) -> Vec<Barrier> {
         let b = host[i];
         if b.kind == 0 && b.flags == 0 && (b.second >> 32) as u32 == b.last as u32 {
             if b.last as u32 == UNORDERED_ACCESS
-                && !host.iter().any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first))
+                && !host
+                    .iter()
+                    .any(|h| h.kind == 2 && (h.first.is_null() || h.first == b.first))
             {
-                host[i] = Barrier { kind: 2, flags: 0, first: b.first, second: 0, last: 0 };
+                host[i] = Barrier {
+                    kind: 2,
+                    flags: 0,
+                    first: b.first,
+                    second: 0,
+                    last: 0,
+                };
                 i += 1;
                 continue;
             }
@@ -1450,7 +1460,12 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("clear target {:?} to {color:?} rects {count}", record.resource));
+        list.note_op(|| {
+            format!(
+                "clear target {:?} to {color:?} rects {count}",
+                record.resource
+            )
+        });
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -2077,13 +2092,15 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the 32 or 64 bits at `address` compare as asked with `reference`; a
+/// 32-bit wait compares the value's bits under `mask`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
     wide: bool,
+    mask: u32,
 }
 
 impl ValueWait {
@@ -2141,7 +2158,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & u64::from(self.mask), self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2159,12 +2176,13 @@ impl ValueWait {
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2195,11 +2213,40 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `(address, comparison, reference, mask, flags)`: the 32 bits at
+/// `address`, under `mask`, against `reference` (GDK gen9 header).
+/// `VICTORY_WAIT_MASK=0` compares all 32 bits, as before. A mask of 0,
+/// which would compare nothing (and wait forever on an equal), is taken
+/// as all 32 bits too: a caller built against a layout without the mask
+/// would pass its flags (usually 0) there.
+extern "system" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    static MASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let masked = *MASKED.get_or_init(|| std::env::var("VICTORY_WAIT_MASK").as_deref() != Ok("0"));
+    let mask = if masked && mask != 0 { mask } else { u32::MAX };
+    if mask != u32::MAX {
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::info!(
+                address = format_args!("{address:#x}"),
+                comparison,
+                reference,
+                mask = format_args!("{mask:#x}"),
+                "a list waits for a memory value under a mask (VICTORY_WAIT_MASK=0 ignores masks)"
+            );
+        }
+    }
+    wait_for(this, address, comparison, u64::from(reference), false, mask);
 }
+/// `(address, comparison, reference, flags)`: no mask on 64-bit waits.
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -2434,6 +2481,36 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 32-bit wait compares the bits under its mask; 64-bit ones have none.
+    #[test]
+    fn value_waits_compare_under_their_mask() {
+        let wait = ValueWait {
+            address: 0,
+            comparison: 3,
+            reference: 0x5,
+            wide: false,
+            mask: 0xff,
+        };
+        assert!(wait.holds_for(0xab05));
+        assert!(!wait.holds_for(0xab06));
+        let ge = ValueWait {
+            comparison: 7,
+            reference: 0x10,
+            mask: 0xffff,
+            ..wait
+        };
+        // The high half is someone else's; it does not make the value larger.
+        assert!(!ge.holds_for(0x7fff_0001));
+        assert!(ge.holds_for(0x0000_0011));
+        let wide = ValueWait {
+            wide: true,
+            mask: u32::MAX,
+            reference: 0x1_0000_0000,
+            ..ge
+        };
+        assert!(wide.holds_for(0x1_0000_0000));
+    }
     use crate::object::slot;
 
     #[test]
@@ -2525,7 +2602,8 @@ mod tests {
         };
         // Make 256x256 R32_FLOAT a back-copied kind, deterministically,
         // independent of the environment.
-        let _test_kinds = ResetTestKinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
+        let _test_kinds =
+            ResetTestKinds(crate::texback::TEST_KINDS.replace(Some(&[(256, 256, 41)])));
         struct ResetTestKinds(Option<&'static [(u64, u32, u32)]>);
         impl Drop for ResetTestKinds {
             fn drop(&mut self) {
@@ -2549,24 +2627,43 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         let new_list = || {
             let mut allocator = null;
-            assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+            assert_eq!(
+                create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+                S_OK
+            );
             let mut list = null;
-            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+            assert_eq!(
+                create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+                S_OK
+            );
             (list, allocator)
         };
         let (list, allocator) = new_list();
         let host = host_list(list).expect("a host list");
         host.texture_written(tex);
-        assert!(host.back_wanted_fresh(tex), "the write registered a read-back");
+        assert!(
+            host.back_wanted_fresh(tex),
+            "the write registered a read-back"
+        );
         // The title reuses the texture's memory: the ticket goes stale.
         crate::texback::replaced(at);
-        assert!(!host.back_wanted_fresh(tex), "the reuse invalidated the read-back");
+        assert!(
+            !host.back_wanted_fresh(tex),
+            "the reuse invalidated the read-back"
+        );
         // Written again in the same list: the read-back is re-registered, not
         // dropped (the old dedup saw an entry for this texture and stopped).
         host.texture_written(tex);
-        assert!(host.back_wanted_fresh(tex), "the second write re-registered the read-back");
+        assert!(
+            host.back_wanted_fresh(tex),
+            "the second write re-registered the read-back"
+        );
         host.close();
-        assert_eq!(host.texture_back_count(), 1, "the rewritten texture was read back");
+        assert_eq!(
+            host.texture_back_count(),
+            1,
+            "the rewritten texture was read back"
+        );
         eprintln!("texture ticket regression exercised on host device");
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
