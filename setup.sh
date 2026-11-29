@@ -33,6 +33,15 @@ fetch() {
   mv "$to.part" "$to"
 }
 
+# Stops before a reset of deps/<name> would drop edits its patch does not hold.
+keep_edits() {
+  local name=$1 dir=$deps/$1
+  if [ -f "$dir/.git/um-patch" ] && [ "$(patched "$dir" | sha256sum)" != "$(sha256sum < "$dir/.git/um-patch")" ]; then
+    echo "deps/$name has changes the patch does not: keep them with tools/patch.sh $name"
+    exit 1
+  fi
+}
+
 source_of() {
   local name=$1 url=$2 ref=$3 dir=$deps/$1 patch=$root/patches/$1.patch sub
   local subs=()
@@ -50,10 +59,7 @@ source_of() {
       git -C "$dir" remote add origin "$url"
   fi
   if [ "$(cat "$dir/.git/um-stamp" 2>/dev/null)" = "$stamp" ]; then return; fi
-  if [ -f "$dir/.git/um-patch" ] && [ "$(patched "$dir" | sha256sum)" != "$(sha256sum < "$dir/.git/um-patch")" ]; then
-    echo "deps/$name has changes the patch does not: keep them with tools/patch.sh $name"
-    exit 1
-  fi
+  keep_edits "$name"
   echo "fetching $name $ref"
   git -C "$dir" fetch -q --depth 1 origin "$ref"
   git -C "$dir" submodule -q foreach --recursive 'git reset -q --hard'
@@ -144,6 +150,7 @@ step_wine() {
   fi
   local stamp="$ref $(sha256sum < "$patch")"
   if [ "$(cat "$dir/.git/um-stamp" 2>/dev/null)" != "$stamp" ]; then
+    keep_edits wine
     echo "fetching wine $ref"
     git -C "$dir" fetch -q --depth 1 origin "$ref" || { echo "note: could not fetch tag $ref; using system wineserver"; return; }
     git -C "$dir" reset -q --hard
@@ -151,6 +158,8 @@ step_wine() {
     if ! git -C "$dir" apply --index "$patch" 2>/dev/null; then
       echo "note: patches/wine.patch does not apply to $ref (newer Wine 11.x already refactored mapped views); using system wineserver"
       git -C "$dir" reset -q --hard
+      # Nothing applied, nothing to keep: the next run must not see the old patch as edits.
+      git -C "$dir" diff HEAD > "$dir/.git/um-patch"
       rm -rf "$b"
       return
     fi
