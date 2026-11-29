@@ -855,7 +855,17 @@ pub(crate) fn leaving(texture: &ID3D12Resource) {
     });
 }
 
+/// Whether `texture` was placed in a pool block, so that an aliasing
+/// barrier on it is legal: a committed texture made when no block had room
+/// must not get one (the list's `Close` fails with `E_INVALIDARG`).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: asking with no buffer writes only `size` and takes no reference.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None).is_ok() }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
+
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     let made = Box::into_raw(Box::new(Reclaim {
         methods: &RECLAIM.0,
