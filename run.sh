@@ -63,19 +63,30 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
-# Keyboard and mouse (legendary's): the title's own PC controls in GTA V's PC layout. Keys in
-# local/native-keys.txt (made from config/native-keys.default.txt; read again within a second when it
-# changes). A click in the window takes the mouse, Left Alt or a Windows key gives it back;
-# VICTORY_MOUSE_SENSITIVITY=<x> sets its speed. KBM=0: the stand-in pad instead (keys in
-# local/data/keys.txt). INPUT=coasting: Coasting's earlier input (mouse taken on focus, F2 toggles).
+# Keyboard and mouse (Vertex's native controls): the title's own PC controls in GTA V's PC layout,
+# with modifier combinations (Ctrl+E), the mouse moving the map's cursor as far as it went, WASD
+# panning the map. Keys in local/native-keys.txt (made from config/native-keys.default.txt; read
+# again within a second when it changes; F4 in the game edits it). A click in the window takes the
+# mouse, Left Alt or a Windows key gives it back; VICTORY_MOUSE_SENSITIVITY=<x> sets its speed.
+# KBM=0: the stand-in pad instead (keys in local/data/keys.txt). INPUT=legendary: legendary's
+# native controls as they were (keys in local/native-keys.legendary.txt). INPUT=coasting:
+# Coasting's earlier input (mouse taken on focus, F2 toggles).
 if [ "${KBM:-1}" = 1 ]; then
-  if [ ! -f "$state/native-keys.txt" ] && [ -f "$root/config/native-keys.default.txt" ]; then
-    cp "$root/config/native-keys.default.txt" "$state/native-keys.txt"
+  keys=native-keys default=native-keys.default
+  [ "${INPUT:-}" = legendary ] && keys=native-keys.legendary default=native-keys.legendary
+  # A file still the old default (legendary's, before Vertex's WASD map pan) is made again from
+  # the new one; a file the player changed is kept.
+  if [ "$keys" = native-keys ] && [ -f "$state/native-keys.txt" ] &&
+    [ "$(sha256sum < "$state/native-keys.txt" | cut -d' ' -f1)" = 8a5ff9371392d16cf33abc5c0764f4342e9f89205cb463e5684f9bdf91324117 ]; then
+    rm "$state/native-keys.txt"
+  fi
+  if [ ! -f "$state/$keys.txt" ] && [ -f "$root/config/$default.txt" ]; then
+    cp "$root/config/$default.txt" "$state/$keys.txt"
   fi
   export VICTORY_KEYBOARD_EVENTS=${VICTORY_KEYBOARD_EVENTS:-1} VICTORY_NATIVE_INPUT=${VICTORY_NATIVE_INPUT:-1}
-  [ -f "$state/native-keys.txt" ] && export VICTORY_NATIVE_KEYS=${VICTORY_NATIVE_KEYS:-$(win "$state/native-keys.txt")}
+  [ -f "$state/$keys.txt" ] && export VICTORY_NATIVE_KEYS=${VICTORY_NATIVE_KEYS:-$(win "$state/$keys.txt")}
 fi
-[ "${INPUT:-}" = coasting ] && export VICTORY_INPUT=coasting
+case "${INPUT:-}" in coasting|legendary) export VICTORY_INPUT=$INPUT;; esac
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
