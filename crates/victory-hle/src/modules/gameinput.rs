@@ -28,6 +28,8 @@ use crate::{HleExport, HleModule};
 mod dualsense;
 
 pub mod binds;
+#[cfg(windows)]
+pub mod menu;
 pub(crate) mod mouse;
 use binds::Part;
 use mouse::{MapCursor, MenuStepper, Mouse, Pace, WheelStick};
@@ -1456,7 +1458,7 @@ static READING: Table<25> = Table([
 /// and toggled with F2, F6 or `, `VICTORY_KEYBINDS`, `VICTORY_KEY_STEER_MS`.
 /// `VICTORY_INPUT=legendary`: the native keyboard and mouse as legendary had them (276e1ec0),
 /// without what Vertex added later: the map cursor by the mouse's distance, Windows-key
-/// combinations kept from the title, and in the loader the modifier
+/// combinations kept from the title, the Controls menu (F4), and in the loader the modifier
 /// combinations and directions written in native-keys.txt.
 pub(crate) fn legendary() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
@@ -1641,8 +1643,8 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            // The F1 settings menu takes the keyboard while it is shown (Dolores c9cf41a2).
-            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+            // The F1 settings menu and the F4 Controls menu take the keyboard while shown.
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || super::menu::OPEN.load(Ordering::Relaxed) {
                 return Vec::new();
             }
             let mut down = asked_keys();
@@ -1710,8 +1712,8 @@ mod host {
         }
 
         fn mouse(&mut self, now: u64, wanted: bool, window: Duration) -> Mouse {
-            // Nor the mouse while the settings menu is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+            // Nor the mouse while either menu is shown.
+            if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) || super::menu::OPEN.load(Ordering::Relaxed) {
                 return Mouse::default();
             }
             self.mouse.poll(now, wanted, window)

@@ -153,6 +153,13 @@ pub fn run(
     victory_hle::modules::files::mount_at('G', title_dir);
     // The stand-in pad's keys, read again within a second when the file changes.
     victory_hle::modules::gameinput::binds::use_file(cfg.data_dir.join("keys.txt"));
+    // The Controls menu (F4) edits native-keys.txt (`VICTORY_NATIVE_KEYS`, else the data
+    // folder's) and the mouse's part of keys.txt.
+    #[cfg(windows)]
+    {
+        victory_hle::modules::gameinput::menu::use_native_file(cfg.data_dir.join("native-keys.txt"));
+        victory_hle::modules::gameinput::menu::start();
+    }
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
