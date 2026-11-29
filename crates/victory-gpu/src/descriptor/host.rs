@@ -4728,6 +4728,15 @@ fn make_descriptor(
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
                 }
+                // (`VICTORY_E5_ALPHA_ONE=1`) The console's R9G9B9E5 has no
+                // alpha: a read gives 1 (component 3 forced to 1: mapping 0,
+                // 1, 2, 5); its stand-in keeps what the pixel shader exported.
+                if crate::resource::e5_alpha_one()
+                    && crate::resource::e5_stand_in(resource)
+                    && let Some(d) = &mut desc
+                {
+                    d.Shader4ComponentMapping = 1 << 3 | 2 << 6 | 5 << 9 | 1 << 12;
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
