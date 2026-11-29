@@ -54,6 +54,7 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod jobs;
+mod kept; // VICTORY_SHRINK_KEPT=1 (off): room only a burst needed, given back
 #[cfg(windows)]
 mod lightprobe;
 pub(crate) mod list;

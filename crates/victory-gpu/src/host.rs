@@ -4811,19 +4811,12 @@ impl HostList {
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
-        self.states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.plane_late
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        // Cleared, a table keeps the room of the list's biggest recording;
+        // `VICTORY_SHRINK_KEPT=1` makes one that only a burst needed anew.
+        crate::kept::clear_table(&mut self.states.lock().unwrap_or_else(|e| e.into_inner()));
+        crate::kept::clear_table(&mut self.twins.lock().unwrap_or_else(|e| e.into_inner()));
+        self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects
             .lock()
