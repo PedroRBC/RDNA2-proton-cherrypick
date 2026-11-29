@@ -67,12 +67,20 @@ fn reflect_in() -> &'static [String] {
     SET.get_or_init(|| {
         let text = std::env::var("VICTORY_AMBIENT_REFLECT_IN")
             .unwrap_or_else(|_| "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha".into());
-        let names: Vec<String> = text
+        let mut names: Vec<String> = text
             .split(',')
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
             .collect();
+        // `VICTORY_REFLECT_SCREEN=1` (legendary 021b06ee, after Trexies'
+        // Whiplash floor patch): the screen-space resolve is held too, here
+        // as a named resolve (its reflections are at (1, 128)).
+        if std::env::var_os("VICTORY_REFLECT_SCREEN").is_some_and(|v| v == "1")
+            && !names.iter().any(|n| n == "CS_ResolveScreenSpace")
+        {
+            names.push("CS_ResolveScreenSpace".to_owned());
+        }
         if !names.is_empty() && reflect_cap() > 0.0 && set() != Set::Off {
             tracing::info!(
                 cap = reflect_cap(),
