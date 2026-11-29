@@ -154,6 +154,16 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// The host device's adapter name and dedicated video memory, when DXGI
+/// named it (the frametime dump's hardware line).
+pub(crate) fn adapter_summary() -> Option<(String, u64)> {
+    let adapter = host()?.adapter.as_ref()?;
+    // SAFETY: a plain DXGI adapter query that fills the structure it returns.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -590,22 +600,24 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns the card's busy percentage the line shows.
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] =
         [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 {
+        (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     tracing::info!(
         target: "stats",
         idle_ms = crate::two(idle),
-        busy_percent = crate::two(if ms > 0.0 {
-            (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0)
-        } else {
-            0.0
-        }),
+        busy_percent = crate::two(busy),
         idle_behind_us_ms = crate::two(behind),
         stood_ms = crate::two(stood),
         "clock"
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -7395,6 +7407,7 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        crate::frametime::tick();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -7410,6 +7423,11 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
+                // `VICTORY_FRAMETIME_DUMP`: the worst and mean frame of this interval,
+        // measured at each present, are taken here, where the interval ends;
+        // the rest of its row is made with the counters, by the meter's thread.
+        let (frame_ms_max, frame_ms_avg, _timed) = crate::frametime::take_interval();
+        let presented = crate::queue::presented();
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -7446,7 +7464,7 @@ impl Meter {
             write_pages::line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            let gpu_pct = card_clock_line(frames, ms);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
@@ -7506,6 +7524,57 @@ impl Meter {
             // Over the same frames as the counts above.
             #[cfg(feature = "diagnostics")]
             let drops = crate::pipeline::take_drops();
+            // `VICTORY_FRAMETIME_DUMP`: one row per summary interval, with the
+            // buckets above, and the worst and mean frame taken where the
+            // interval ended.
+            #[cfg(feature = "diagnostics")]
+            let (ram_mb, cpu_pct) = (
+                crate::copystat::process_memory().1 as f64 / (1 << 20) as f64,
+                crate::copystat::cpu_percent(elapsed),
+            );
+            #[cfg(not(feature = "diagnostics"))]
+            let (ram_mb, cpu_pct) = (0.0, 0.0);
+            let row = crate::frametime::Row {
+                frame: presented,
+                frames,
+                fps,
+                ms,
+                frame_ms_max,
+                frame_ms_avg,
+                cpu_prepare_ms: cpu,
+                gpu_ms: gpu,
+                gpu_pct,
+                copies_ms: copy_ms,
+                copies_mb: copy_mb,
+                textures_ms: texture_ms,
+                textures_mb: texture_mb,
+                // (No copy-back timing in xmem's frame line.)
+                copyback_ms: 0.0,
+                copyback_mb: 0.0,
+                draws,
+                dropped,
+                making: crate::pipeline::making() as f64,
+                indirect,
+                heap_passes: picked,
+                heap_ms: picked_ms,
+                texture_refresh_ms: 0.0,
+                card_passes: 0.0,
+                card_compares: 0.0,
+                card_sent_mb: card[0] as f64 / frames / 1e6,
+                card_ranges: card[1] as f64 / frames,
+                // xmem's card stats: bytes and ranges sent, copies and their bytes.
+                card_pieces: card[2] as f64,
+                card_fetched: 0.0,
+                card_fetched_mb: card[3] as f64 / 1e6,
+                card_waits: 0.0,
+                card_wait_ms: 0.0,
+                twins_into_depth: twin_to_depth,
+                twins_into_colour: twin_to_colour,
+                depth_planes: planes,
+                ram_mb,
+                cpu_pct,
+            };
+            crate::frametime::record(&row);
             if !five {
                 return;
             }
