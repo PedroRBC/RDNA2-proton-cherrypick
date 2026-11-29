@@ -132,6 +132,8 @@ pub use host::on_failure;
 /// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;
+#[cfg(windows)]
+pub use host::{early as host_early, prepare as prepare_host};
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
