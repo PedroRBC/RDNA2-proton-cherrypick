@@ -151,6 +151,8 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
+    // The stand-in pad's keys, read again within a second when the file changes.
+    victory_hle::modules::gameinput::binds::use_file(cfg.data_dir.join("keys.txt"));
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });

@@ -48,6 +48,8 @@ if [ "${FFX_FG:-0}" = 1 ]; then
   fi
 fi
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
+# The keyboard and mouse below take the one pad the title knows, focused on the game window.
+export VICTORY_ONE_PAD=0 VICTORY_PAD_FOCUS=1
 if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # EARLY_EXTRA=1: also start the pipelines on VIctory-BigCheese's early list at their creation.
 if [ "${EARLY_EXTRA:-0}" = 1 ]; then
@@ -61,6 +63,19 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Keyboard and mouse (legendary's): the title's own PC controls in GTA V's PC layout. Keys in
+# local/native-keys.txt (made from config/native-keys.default.txt; read again within a second when it
+# changes). A click in the window takes the mouse, Left Alt or a Windows key gives it back;
+# VICTORY_MOUSE_SENSITIVITY=<x> sets its speed. KBM=0: the stand-in pad instead (keys in
+# local/data/keys.txt). INPUT=coasting: Coasting's earlier input (mouse taken on focus, F2 toggles).
+if [ "${KBM:-1}" = 1 ]; then
+  if [ ! -f "$state/native-keys.txt" ] && [ -f "$root/config/native-keys.default.txt" ]; then
+    cp "$root/config/native-keys.default.txt" "$state/native-keys.txt"
+  fi
+  export VICTORY_KEYBOARD_EVENTS=${VICTORY_KEYBOARD_EVENTS:-1} VICTORY_NATIVE_INPUT=${VICTORY_NATIVE_INPUT:-1}
+  [ -f "$state/native-keys.txt" ] && export VICTORY_NATIVE_KEYS=${VICTORY_NATIVE_KEYS:-$(win "$state/native-keys.txt")}
+fi
+[ "${INPUT:-}" = coasting ] && export VICTORY_INPUT=coasting
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi

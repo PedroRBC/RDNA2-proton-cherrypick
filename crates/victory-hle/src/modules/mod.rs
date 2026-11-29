@@ -21,7 +21,8 @@ pub(crate) mod dstorage;
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
-pub(crate) mod gameinput;
+pub mod gameinput;
+mod gameinput_coasting;
 pub(crate) mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;

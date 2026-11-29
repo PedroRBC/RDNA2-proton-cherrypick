@@ -313,7 +313,15 @@ fn hook(hwnd: HWND) {
             fullscreen(hwnd);
         }
     }
-    super::gameinput::mouse::install(hwnd);
+    if super::gameinput::coasting() {
+        super::gameinput_coasting::mouse::install(hwnd);
+    }
+}
+
+/// A window the title made.
+pub(crate) fn is_title_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain query; a null window has no properties.
+    !hwnd.is_null() && unsafe { !wm::GetPropW(hwnd, TITLE_PROC).is_null() }
 }
 
 /// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
@@ -367,7 +375,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
+    if super::gameinput::coasting()
+        && let Some(result) = super::gameinput_coasting::mouse::window_message(hwnd, message, wparam, lparam)
+    {
         return result;
     }
     if message == wm::WM_ERASEBKGND {
@@ -398,8 +408,9 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETCURSOR
         && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
-        && super::gameinput::cursor_locked()
+        && (super::gameinput::mouse::taken() || super::gameinput::coasting() && super::gameinput_coasting::cursor_locked())
     {
+        // While the mouse turns the view there is no cursor over the picture.
         // SAFETY: hides the cursor only inside our client area on the UI thread.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return 1;
