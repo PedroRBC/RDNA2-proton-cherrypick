@@ -1294,16 +1294,27 @@ fn video_memory_percent() -> u64 {
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
-/// passes 1024, then 512 from 92 % of the VRAM budget and 256 from 97 % (after
-/// `VIctory-vitesse` 7ada43b6).
+/// passes `VICTORY_TEXTURE_MAX` or `VICTORY_TEXTURE_MAX_DIM` (0: uncapped; unset: 1024, then 512 from 92 %
+/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
 /// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
-    let max = match video_memory_percent() {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        // `VICTORY_TEXTURE_MAX_DIM`, legendary's name (bc8c88c5), is taken too.
+        std::env::var("VICTORY_TEXTURE_MAX")
+            .or_else(|_| std::env::var("VICTORY_TEXTURE_MAX_DIM"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    if set == Some(0) {
+        return 0;
+    }
+    let max = set.unwrap_or_else(|| match video_memory_percent() {
         0..92 => 1024,
         92..97 => 512,
         _ => 256,
-    };
+    });
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
