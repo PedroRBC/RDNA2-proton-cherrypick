@@ -13,3 +13,10 @@ git -C "$dir" submodule -q foreach --recursive \
 patched "$dir" > "$dir/.git/um-patch"
 stamp=$(cat "$dir/.git/um-stamp")
 echo "${stamp%% *} $(cat "$root/patches/$name".patch "$root/patches/$name".*.patch 2>/dev/null | sha256sum)" > "$dir/.git/um-stamp"
+# New files reach the patch only once added (build leftovers such as meson's .wraplock must not).
+new=$(git -C "$dir" ls-files --others --exclude-standard
+  git -C "$dir" submodule -q foreach --recursive 'git ls-files --others --exclude-standard | sed "s|^|$displaypath/|"')
+if [ -n "$new" ]; then
+  echo "not in the patch: new files git does not track yet (git -C deps/$name add <file>, or in its submodule, then run this again):"
+  echo "$new"
+fi
