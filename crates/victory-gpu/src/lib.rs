@@ -118,6 +118,8 @@ mod probe;
 mod records;
 #[cfg(windows)]
 pub mod um;
+#[cfg(windows)]
+mod wine;
 
 #[cfg(windows)]
 pub use host::on_failure;
