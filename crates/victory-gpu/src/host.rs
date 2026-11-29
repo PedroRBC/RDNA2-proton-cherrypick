@@ -4149,7 +4149,8 @@ impl Host {
     ///
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`JOINS`]): those go to the queue in calls of their own, one after the
-    /// other, as they would have.
+    /// other, as they would have. On vkd3d, [`join_host_submits`] replaces
+    /// each separate send with a global barrier in that part's first prelude.
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
@@ -4202,6 +4203,13 @@ impl Host {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
+        // A repeated list could reset the same prelude later in this batch.
+        let join = late
+            && !parts.is_empty()
+            && join_host_submits(&self.device)
+            && parts.iter().filter_map(|&n| runs.get(n)).all(|&first| {
+                runs.iter().filter(|&&run| std::ptr::eq(run, first)).take(2).count() == 1
+            });
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -4270,10 +4278,11 @@ impl Host {
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
         let mut pooled = Vec::new();
-        for list in runs {
+        for (run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
+            let boundary = join && run != 0 && parts.binary_search(&run).is_ok();
+            if let Some(prelude) = list.prelude(&uploads, &mut pooled, boundary) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -4329,10 +4338,11 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts
-                .iter()
-                .filter_map(|&n| firsts.get(n).copied())
-                .collect();
+            let cuts: Vec<usize> = if join {
+                Vec::new()
+            } else {
+                parts.iter().filter_map(|&n| firsts.get(n).copied()).collect()
+            };
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 image_fence::sending(*submitted);
@@ -5223,10 +5233,14 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
+    ///
+    /// At a joined submission boundary (`boundary`) it also orders the part
+    /// before it ahead of any work in this one, its own copies included.
     fn prelude(
         &self,
         uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
         pooled: &mut Vec<Pooled>,
+        boundary: bool,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -5334,13 +5348,28 @@ impl HostList {
         } else {
             Vec::new()
         };
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
+        let empty = barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty();
+        if empty && !boundary {
             return None;
         }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
             list.Reset(allocator, None).and_then(|()| {
+                if boundary {
+                    let precise = list.cast::<ID3D12GraphicsCommandList7>()?;
+                    let all = D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                    };
+                    precise.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all },
+                    }]);
+                }
                 {
                     #[cfg(feature = "diagnostics")]
                     let _port = (!aliasing.is_empty() || !to_copy.is_empty())
@@ -9276,4 +9305,33 @@ mod batch {
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
     }
+}
+
+/// (`VICTORY_CP_JOIN_SUBMITS=1`, off) The parts of a joined submission go to
+/// the queue in one call, each after a global barrier that keeps execution
+/// and memory in order on vkd3d. Off on native D3D12, where changing the
+/// batch also changes legacy state decay.
+fn join_host_submits(device: &ID3D12Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var_os("VICTORY_CP_JOIN_SUBMITS").is_some_and(|v| v == "1")
+            || !crate::wine::on_wine()
+            || !crate::waits::precise()
+        {
+            return false;
+        }
+        // vkd3d's ID3D12DeviceExt; only IUnknown's own methods are used.
+        const VKD3D_DEVICE_EXT: windows::core::GUID =
+            windows::core::GUID::from_u128(0x11ea7a1a_0f6a_49bf_b612_3e30f8e201dd);
+        let mut ext = std::ptr::null_mut();
+        // SAFETY: the live device writes a referenced COM interface on success.
+        unsafe {
+            if device.query(&VKD3D_DEVICE_EXT, &mut ext).is_err() || ext.is_null() {
+                return false;
+            }
+            drop(windows::core::IUnknown::from_raw(ext));
+        }
+        tracing::info!("joined submissions: one queue call a submission (VICTORY_CP_JOIN_SUBMITS)");
+        true
+    })
 }

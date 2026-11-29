@@ -1363,8 +1363,39 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((title_root(device, bytes)?, bytes.to_vec()))
     }
+}
+
+/// (`VICTORY_CP_SHARE_ROOTS=1`, off) Pipelines whose root signatures are
+/// byte for byte the same share one object, so the host list does not set
+/// the root signature again between them. The serialized blob covers the
+/// parameters, their flags, descriptor ranges and static samplers.
+fn title_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static SHARE: OnceLock<bool> = OnceLock::new();
+    let share = *SHARE.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CP_SHARE_ROOTS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("root signatures: identical ones shared (VICTORY_CP_SHARE_ROOTS)");
+        }
+        on
+    });
+    // SAFETY: the root signature serializer produced these bytes.
+    let make = || unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, bytes) };
+    if !share {
+        return make();
+    }
+    static ROOTS: OnceLock<Mutex<HashMap<Vec<u8>, ID3D12RootSignature>>> = OnceLock::new();
+    let mut roots = ROOTS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = roots.get(bytes) {
+        return Ok(root.clone());
+    }
+    let root = make()?;
+    roots.insert(bytes.to_vec(), root.clone());
+    Ok(root)
 }
 
 #[cfg(test)]
