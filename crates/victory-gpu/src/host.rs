@@ -4231,7 +4231,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch::reused();
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -4380,6 +4380,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
             };
+            batch.give_back();
             working(was_working);
             return Some((submitted, sent));
         }
@@ -4486,6 +4487,7 @@ impl Host {
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock);
+        batch.give_back();
         working(was_working);
         None
     }
@@ -6360,6 +6362,46 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+// (trustno1 19720fe via OP-lite e5e7120e, `VICTORY_BATCH_KEEP=1`, off by
+// default) The last submission's [`Batch`] on this thread, emptied, with the
+// room its tables and lists grew to: each submission (some 28 a frame) made
+// them anew, hash tables rehashed as they grew. Exact: every field is emptied.
+thread_local! {
+    static KEPT_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
+fn batch_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_KEEP").is_some_and(|v| v == "1"))
+}
+
+impl Batch {
+    /// This thread's last one, emptied ([`KEPT_BATCH`]), or a new one.
+    fn reused() -> Batch {
+        if !batch_keep() {
+            return Batch::default();
+        }
+        KEPT_BATCH.take().unwrap_or_default()
+    }
+
+    /// Emptied (the room kept) for the thread's next submission.
+    fn give_back(self) {
+        if !batch_keep() {
+            return;
+        }
+        // (Destructured: a field added to `Batch` must be emptied here too.)
+        let Batch { mut refreshes, mut index, mut textures, mut due, mut placed, mut fills, mut ahead, front: _ } = self;
+        refreshes.clear();
+        index.clear();
+        textures.clear();
+        due.clear();
+        placed.clear();
+        fills.clear();
+        ahead.clear();
+        KEPT_BATCH.set(Some(Batch { refreshes, index, textures, due, placed, fills, ahead, front: false }));
+    }
 }
 
 /// Per copy (by address) what is refreshed in front of a submission's steps:
