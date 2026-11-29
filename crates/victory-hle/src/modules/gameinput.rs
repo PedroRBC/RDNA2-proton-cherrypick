@@ -30,7 +30,7 @@ mod dualsense;
 pub mod binds;
 pub(crate) mod mouse;
 use binds::Part;
-use mouse::{MenuStepper, Mouse, Pace, WheelStick};
+use mouse::{MapCursor, MenuStepper, Mouse, Pace, WheelStick};
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -451,6 +451,8 @@ struct State {
     menu_stepper: MenuStepper,
     /// Mouse motion -> held radial stick on Weapon / Radio Wheel (native mode).
     wheel_stick: WheelStick,
+    /// Mouse motion -> the map screen's cursor, as distance (native mode).
+    map_cursor: MapCursor,
     /// Latched mouse wheel notches (0x81 WheelUp, 0x82 WheelDown) so quick scrolls aren't lost.
     wheel_latch: Latch,
     /// Latched map zoom pulses from mouse wheel (1 = zoom in RT, 2 = zoom out LT).
@@ -527,6 +529,7 @@ impl Hub {
                 unseen: Unseen::default(),
                 menu_stepper: MenuStepper::default(),
                 wheel_stick: WheelStick::default(),
+                map_cursor: MapCursor::default(),
                 wheel_latch: Latch::default(),
                 map_zoom_latch: Latch::default(),
             }),
@@ -641,7 +644,9 @@ impl State {
             Vec::new()
         };
         // Native mode context routing (told by the loader from the game's own actions):
-        // - Map screen: mouse smoothly pans the map cursor (left stick), wheel zooms (RT/LT).
+        // - Map screen: the mouse moves the map cursor as far as the mouse went (left stick,
+        //   MapCursor), wheel zooms (RT/LT); a click accepts (waypoint) where that cursor is.
+        //   `VICTORY_INPUT=legendary`: the mouse's camera stick moves it, as before.
         // - Other menus (pause/settings): mouse steps D-pad up/down/left/right cleanly without
         //   fighting WASD; wheel scrolls up/down via native WheelUp/WheelDown keys.
         // - Weapon/Radio Wheel: mouse drives a virtual radial stick (holds angle on right stick).
@@ -703,6 +708,13 @@ impl State {
             self.menu_stepper.clear();
             0
         };
+        // The map: the mouse's distance moves the title's map cursor as far, at any frame rate.
+        let map_stick = if *NATIVE && in_menu && in_map && !legendary() {
+            self.map_cursor.step(mouse.raw, binds::mouse_options().sensitivity)
+        } else {
+            self.map_cursor.clear();
+            (0.0, 0.0)
+        };
         let wheel_pos = if *NATIVE && !in_menu && in_wheel {
             self.wheel_stick.step(mouse.raw, binds::mouse_options().sensitivity)
         } else {
@@ -721,7 +733,7 @@ impl State {
         let to_menu = |mut p: PadState| {
             if *NATIVE && in_menu {
                 if in_map {
-                    (p.left_x, p.left_y) = (p.right_x, p.right_y);
+                    (p.left_x, p.left_y) = if legendary() { (p.right_x, p.right_y) } else { map_stick };
                     p.left_trigger = p.left_trigger.max(map_zoom_triggers.0);
                     p.right_trigger = p.right_trigger.max(map_zoom_triggers.1);
                 } else {
@@ -1442,6 +1454,21 @@ static READING: Table<25> = Table([
 /// (`VICTORY_INPUT=coasting`, also chosen by its own switches
 /// `VICTORY_PC_CONTROLS=1` and `VICTORY_KBM_PC=1`): mouse look taken on focus
 /// and toggled with F2, F6 or `, `VICTORY_KEYBINDS`, `VICTORY_KEY_STEER_MS`.
+/// `VICTORY_INPUT=legendary`: the native keyboard and mouse as legendary had them (276e1ec0),
+/// without what Vertex added later: the map cursor by the mouse's distance, Windows-key
+/// combinations kept from the title, and in the loader the modifier
+/// combinations and directions written in native-keys.txt.
+pub(crate) fn legendary() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_INPUT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("legendary"));
+        if on {
+            tracing::info!("input: legendary's native keyboard and mouse (VICTORY_INPUT=legendary)");
+        }
+        on
+    });
+    *ON
+}
+
 pub(crate) fn coasting() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
@@ -1545,6 +1572,10 @@ mod host {
         keys: Latch,
         /// Button presses, per pad.
         buttons: [Latch; PADS],
+        /// Until when a Windows key counts as held (Vertex 56f395e1): Win+<key> shortcuts of
+        /// the system or an overlay (Win+G, Win+Shift+S, Win+Alt+V) never leak `<key>` into the
+        /// title, even when Win is let go a moment before `<key>`.
+        win_suppressed_until: Option<Instant>,
     }
 
     impl Host {
@@ -1617,18 +1648,29 @@ mod host {
             let mut down = asked_keys();
             down.extend(scripted());
             if focused() {
+                let now = Instant::now();
+                // SAFETY: plain queries of the left and right Windows keys.
+                let win_down = !super::legendary() && unsafe { GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0 };
+                if win_down {
+                    self.win_suppressed_until = Some(now + Duration::from_millis(250));
+                }
+                let win_suppressed = win_down || self.win_suppressed_until.is_some_and(|until| now < until);
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08; `mouse` has them).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
+                let held: Vec<u8> = if win_suppressed {
+                    Vec::new()
+                } else {
+                    (0x08..=0xFE_u8)
+                        .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                        // SAFETY: plain queries.
+                        .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                        .collect()
+                };
                 // A key tapped between two of the title's looks stays down
                 // until it has looked.
                 let held: Vec<u32> = held.into_iter().map(u32::from).collect();
                 let looks = LOOKS.load(Ordering::Relaxed);
-                let latched = self.keys.report(&held, looks, Instant::now());
+                let latched = self.keys.report(&held, looks, now);
                 for vk in latched.into_iter().map(|vk| vk as u8) {
                     if !down.contains(&vk) {
                         down.push(vk);
@@ -2126,6 +2168,9 @@ mod tests {
         // Blocking enumeration ran before registration returned: with no
         // host pad the keyboard's stand-in is the only one.
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        // Connected and input enabled only: more bits read as a lost controller (Vertex b1952f92).
+        assert_eq!(device_status(&hub.devices[FALLBACK]), STATUS_CONNECTED);
+        assert_eq!(device_status(&hub.devices[KEYBOARD]), STATUS_CONNECTED);
 
         host.lock().unwrap().pads[1] = Some(PadState {
             buttons: A,
