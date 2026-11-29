@@ -108,7 +108,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
             .is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
+        || crate::resource::is_aliased(resource)
     {
         return turned_down();
     }
