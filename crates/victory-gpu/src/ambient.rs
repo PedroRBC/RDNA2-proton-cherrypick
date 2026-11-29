@@ -235,6 +235,14 @@ fn bounds() -> (f32, f32) {
         Some(b) if crate::pipeline::builder_runs() => (b.least, b.most),
         _ => {
             let most = *MOST.get_or_init(|| {
+                // `VICTORY_AMBIENT_KEEP=0` (legendary 9dd301ab, from Dolores via
+                // OP-lite e5e7120e): what the resolve left is not kept at all
+                // (without rays its inputs are never written and it holds
+                // whatever their memory did: magenta on blinds and lampshades
+                // lit from behind).
+                if std::env::var_os("VICTORY_AMBIENT_KEEP").is_some_and(|v| v == "0") {
+                    return 0.0;
+                }
                 std::env::var("VICTORY_AMBIENT_MOST")
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
@@ -730,7 +738,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float bound = fresh > 0.0 && most > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
