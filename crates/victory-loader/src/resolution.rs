@@ -108,6 +108,25 @@ pub(crate) fn asked_ffx_scale() -> Option<f32> {
     scale
 }
 
+/// The output and render sizes the title's FSR 4 build takes, as it says
+/// when given others ("maxUpscaleSize must be 1920x1080", "renderSize must
+/// be 1280x720"); with any other pair it divides by zero (+0x28f03e8).
+const FFX_OUTPUT: (u32, u32) = (1920, 1080);
+const FFX_RENDER: (u32, u32) = (1280, 720);
+
+/// The render size FidelityFX's method (+0x28ef680) gives for `output` at
+/// `scale`: each side times the scale in `f32`, truncated.
+fn ffx_render(output: (u32, u32), scale: f32) -> (u32, u32) {
+    let side = |n: u32| (n as f32 * scale) as u32;
+    (side(output.0), side(output.1))
+}
+
+/// Whether FidelityFX at `scale` on `output` (`None`: the title's own) gets
+/// the one pair of sizes the title's FSR 4 takes.
+fn ffx_fits(output: Option<(u32, u32)>, scale: f32) -> bool {
+    output == Some(FFX_OUTPUT) && ffx_render(FFX_OUTPUT, scale) == FFX_RENDER
+}
+
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub(crate) fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
@@ -377,11 +396,13 @@ pub unsafe fn write_at(base: usize, size: usize, at: usize, stock: &[u8], code: 
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    // (Unknown here with the output size patch: that sets the output.)
+    let output = if native_size { None } else { asked_output() };
     if native_size {
         if std::env::var_os("VICTORY_OUTPUT").is_some() {
             println!("resolution: VICTORY_OUTPUT left out, the output size patch sets the output");
         }
-    } else if let Some((w, h)) = asked_output() {
+    } else if let Some((w, h)) = output {
         // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
         // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
         // its own 3840x2160 plane over the scene, as Series S draws it, so the
@@ -417,10 +438,21 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
     if let Some(s) = asked_render_scale().filter(|_| !native_size) {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
+    let mut upscaler = asked_upscaler();
     if let Some(s) = asked_ffx_scale() {
-        asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+        if ffx_fits(output, s) {
+            asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+        } else {
+            // Picking FidelityFX anyway would crash at its own scale too.
+            upscaler = upscaler.filter(|&kind| kind != 7);
+            let render = output.map(|o| ffx_render(o, s));
+            tracing::warn!(scale = s, ?output, ?render, "resolution: FidelityFX's render scale not patched and FidelityFX not picked: the title's FSR 4 takes only 1920x1080 rendered at 1280x720 and divides by zero otherwise");
+            println!(
+                "resolution: VICTORY_FFX_SCALE={s} left out (output {output:?}, render {render:?}), and so VICTORY_UPSCALER=7: the title's FSR 4 takes only VICTORY_OUTPUT=1920x1080 with VICTORY_FFX_SCALE=0.6666667 (1280x720)"
+            );
+        }
     }
-    if let Some(kind) = asked_upscaler() {
+    if let Some(kind) = upscaler {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
     if !title_watchdog_kept() {
@@ -463,6 +495,19 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    /// 0.67 on 1920x1080 is the 1286x723 the title refused (and then
+    /// divided by zero); only 2/3 on 1920x1080 gives its 1280x720.
+    #[test]
+    fn fidelityfx_gets_only_the_sizes_the_title_takes() {
+        assert_eq!(ffx_render((1920, 1080), 0.67), (1286, 723));
+        assert!(!ffx_fits(Some((1920, 1080)), 0.67));
+        let two_thirds = parse_render_scale("0.6666667").unwrap();
+        assert!(ffx_fits(Some((1920, 1080)), two_thirds));
+        assert!(ffx_fits(Some((1920, 1080)), 2.0 / 3.0));
+        assert!(!ffx_fits(Some((2560, 1440)), two_thirds));
+        assert!(!ffx_fits(None, two_thirds));
     }
 
     /// The calls and loads in the bytes compared are the ones the
