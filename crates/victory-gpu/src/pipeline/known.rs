@@ -485,14 +485,19 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
+    let untranslated = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if !crate::shader_cache::on_disk(&build, bytes) {
-                            crate::shader_cache::precompile(bytes)
-                                .map_err(std::io::Error::other)?;
+                            // A shader that does not translate (yet) has no translation
+                            // to repair; its pipelines are refused where they are made.
+                            if crate::shader_cache::precompile(bytes).is_err() {
+                                untranslated.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             if !crate::shader_cache::on_disk(&build, bytes) {
                                 return Err(std::io::Error::other("shader translation not saved"));
                             }
@@ -510,8 +515,13 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
             w.join()
                 .map_err(|_| std::io::Error::other("shader worker stopped"))??;
         }
-        Ok(())
-    })
+        Ok::<_, std::io::Error>(())
+    })?;
+    let n = untranslated.into_inner();
+    if n != 0 {
+        println!("{n} known shaders do not translate: left out");
+    }
+    Ok(())
 }
 
 pub fn prepare_start() -> std::io::Result<()> {
