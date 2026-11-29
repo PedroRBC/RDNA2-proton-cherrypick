@@ -2028,6 +2028,15 @@ thread_local! {
     pub(super) static TEST_SCC_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_D16_BITS=1` (Scarlett, legendary bab31462): d16 image loads and
+/// gathers through views of integer formats keep their 16 bits
+/// ([`Lower::d16_bits`]) instead of converting them as a float (0 or NaN).
+/// Off by default, as the fixes above, to keep the cached translations; the
+/// shader cache keys on it when on.
+pub fn d16_bits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D16_BITS").is_some_and(|v| v == "1"))
+}
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether the card runs
@@ -5638,6 +5647,28 @@ impl<'a> Lower<'a> {
 
     fn as_int(&mut self, f: V) -> V {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
+    }
+
+    /// (Scarlett, `VICTORY_D16_BITS`) A d16 load's 16 bits from `x`, the 32-bit value a
+    /// float-typed image load returned. Through a view of an integer format the host passes
+    /// the integer's bits unconverted: a 16-bit unsigned (or non-negative signed) value is a
+    /// tiny denormal there (bits up to 0xFFFF), a negative signed one sign-extended (bits
+    /// from 0xFFFF8000), and the console's d16 load gives its low 16 bits; converting them as
+    /// a float gave 0 (or NaN). Every other value is converted to a half as before.
+    fn d16_bits(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let half = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+        if !d16_bits_on() {
+            return half;
+        }
+        let bits = self.as_int(x);
+        let (top, neg) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF_7FFF));
+        let small = self.s.m.cmp(c, pred::IULE, bits, top);
+        let negative = self.s.m.cmp(c, pred::IUGT, bits, neg);
+        let integer = self.s.m.bin(c, Bin::Or, small, negative);
+        let low = self.s.m.bin(c, Bin::And, bits, top);
+        self.s.m.select(c, integer, low, half)
     }
 
     /// The SDWA operand selection of source `k`: a byte or word of the
@@ -16901,11 +16932,16 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
-                let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                // d16 results are taken as floats (rounded to nearest even); (Scarlett) a
+                // load or gather through an integer view keeps its 16 bits ([`Self::d16_bits`]).
+                // shortcut: samples are always floats.
+                if matches!(op, 66 | 73) {
+                    self.d16_bits(x)
+                } else {
+                    let i32t = self.s.t.i32;
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                }
             } else {
                 self.as_int(x)
             });
