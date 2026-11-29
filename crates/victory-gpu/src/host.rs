@@ -6168,11 +6168,42 @@ pub(crate) type ByCopy<T> =
 #[derive(Default)]
 pub(crate) struct AddressHash(u64);
 
+/// `VICTORY_WORD_HASH=1` (default off; OP-lite e5e7120e via Dolores):
+/// [`AddressHash`] takes byte strings (array keys: the table memo's 32
+/// descriptor bytes, a record's 12) eight bytes a round instead of one. Only
+/// where keys land in the maps changes; maps compare keys whole.
+pub(crate) fn word_hash() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WORD_HASH").is_some_and(|v| v == "1"))
+}
+
+impl AddressHash {
+    /// (`VICTORY_WORD_HASH`) [`std::hash::Hasher::write`] eight bytes a round.
+    fn write_words(&mut self, bytes: &[u8]) {
+        use std::hash::Hasher;
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_usize(u64::from_le_bytes(w.try_into().unwrap_or_default()) as usize);
+        }
+        let tail = words.remainder();
+        if !tail.is_empty() {
+            let mut last = [0u8; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            self.write_usize((u64::from_le_bytes(last) ^ (tail.len() as u64) << 59) as usize);
+        }
+    }
+}
+
 impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
+        // (`VICTORY_WORD_HASH`) Eight bytes a round instead of one: the
+        // tables' 32-byte descriptor keys took 32 rounds.
+        if word_hash() {
+            return self.write_words(bytes);
+        }
         for &b in bytes {
             self.write_usize(usize::from(b));
         }
