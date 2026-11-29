@@ -17,8 +17,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-/// The output of `VICTORY_NATIVE_1440P=1` with no other size asked.
-pub const WIDTH: u32 = 2560;
+/// The lines of `VICTORY_NATIVE_1440P=1` with no other size asked (2560x1440).
 pub const HEIGHT: u32 = 1440;
 
 /// Whether any of the switches asks for the patch.
@@ -194,7 +193,7 @@ mod tests {
     #[test]
     fn sizes_by_aspect_and_hud() {
         let none = |_: &str| None;
-        assert_eq!(from_env(none), (WIDTH, HEIGHT));
+        assert_eq!(from_env(none), (2560, HEIGHT));
         let wide = aspect("21:9").unwrap();
         assert_eq!(fitted(wide, 1440), (3440, 1440));
         assert_eq!(fitted(aspect("16:9").unwrap(), 1440), (2560, 1440));
@@ -211,7 +210,7 @@ mod tests {
         assert_eq!(from_env(set(&[("VICTORY_HUD_LINES", "2160")])), (3840, 2160));
         assert_eq!(from_env(set(&[("VICTORY_OUTPUT_SIZE", "1920x1080")])), (1920, 1080));
         assert_eq!(from_env(set(&[("VICTORY_OUTPUT_SIZE", "1920x1081"), ("VICTORY_ASPECT", "21:9")])), (3440, 1440));
-        assert_eq!(from_env(set(&[("VICTORY_OUTPUT_SIZE", "7680x4320")])), (WIDTH, HEIGHT));
+        assert_eq!(from_env(set(&[("VICTORY_OUTPUT_SIZE", "7680x4320")])), (2560, HEIGHT));
     }
 
     #[test]

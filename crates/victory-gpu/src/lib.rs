@@ -123,6 +123,10 @@ pub mod um;
 #[cfg(windows)]
 mod wine;
 
+/// The F1 settings menu is shown: the title takes no keyboard or mouse while
+/// it is (`victory-hle`'s input module reads it). Dolores c9cf41a2.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(windows)]
 pub use host::on_failure;
 /// `victory node-probe` (see `host::node_test`).

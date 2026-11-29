@@ -161,6 +161,11 @@ fn mode_cell() -> &'static AtomicU8 {
     MODE.get_or_init(|| AtomicU8::new(initial_mode()))
 }
 
+/// Shows the full panel or hides it (the F1 settings menu's `VICTORY_PANEL`).
+pub(super) fn show(on: bool) {
+    mode_cell().store(if on { MODE_FULL } else { MODE_HIDDEN }, Ordering::Relaxed);
+}
+
 fn last_visible_cell() -> &'static AtomicU8 {
     static LAST: OnceLock<AtomicU8> = OnceLock::new();
     LAST.get_or_init(|| {
