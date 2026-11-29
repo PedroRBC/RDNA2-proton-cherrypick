@@ -28,6 +28,8 @@ pub mod console;
 mod copystat;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod debug_hud;
 pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]
