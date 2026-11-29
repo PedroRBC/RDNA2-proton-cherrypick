@@ -448,9 +448,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// against a picture wrong until the scene ends.
 /// On by default; `VICTORY_PIPELINE_COMPUTE_WAIT=0`: within the budget, as
 /// before.
+/// Off by default here (`=1` turns it on): together with Coasting's own compute
+/// waits and legendary's ports it held loading past the title's watchdog
+/// (+0x2215c35) on an RX 6700 XT; without it the same build reached the world.
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_some_and(|v| v == "1"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
