@@ -294,11 +294,13 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the processor's, 2 to 6
+/// (`VICTORY_WIDE_WORKERS=<n>`: n, 1 to 16).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, |n| n.get() / 4)
-        .clamp(2, 6)
+    if let Some(n) = std::env::var("VICTORY_WIDE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
 fn workers() -> &'static Workers {
