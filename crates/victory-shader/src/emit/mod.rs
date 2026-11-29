@@ -218,7 +218,17 @@ pub fn rt_miss() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let passes = parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref());
+        // `VICTORY_HOIST_LOADS=1` (off): reads reused across blocks and
+        // loop-invariant work before the loop, in modules that write no memory
+        // (`bitcode::opt::HOIST`; klbf-lab, portB).
+        if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
+            passes | bitcode::opt::HOIST
+        } else {
+            passes
+        }
+    })
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -1285,7 +1295,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST);
+        assert_eq!(parse_shader_opt(Some("255")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
