@@ -320,8 +320,12 @@ pub fn run(
     #[cfg(windows)]
     if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;
+        // Any output size (VICTORY_NATIVE_1440P, VICTORY_OUTPUT_SIZE,
+        // VICTORY_ASPECT, VICTORY_HUD_LINES; Series X; off without them).
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        let native = unsafe { crate::native_size::apply_asked(image.base(), size, matches!(console, Console::SeriesX)) };
+        // SAFETY: as above.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, native) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

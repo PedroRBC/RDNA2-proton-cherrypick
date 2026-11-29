@@ -6,6 +6,7 @@
 mod census;
 mod inspect;
 mod memcmp;
+mod native_size;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
