@@ -33,6 +33,11 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    /// `[env]`: switches (`VICTORY_...`) as a launcher script would set them,
+    /// for a start without one (a shortcut straight to the executable). A
+    /// variable already set in the environment wins (Dolores c9cf41a2).
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -69,9 +74,13 @@ impl Config {
             Some((path, text)) => {
                 let parsed: FileConfig =
                     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                apply_env(Some(&path), &parsed.env);
                 (Some(path), parsed)
             }
-            None => (None, FileConfig::default()),
+            None => {
+                apply_env(None, &Default::default());
+                (None, FileConfig::default())
+            }
         };
         Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
     }
@@ -115,6 +124,75 @@ impl Config {
     }
 }
 
+/// Sets `[env]` and then the F1 menu's saved settings (`VICTORY_MENU_FILE`,
+/// by default `victory-settings.txt` beside the toml) once per process.
+/// Variables set before the start (a launcher's, a bench's) win over both;
+/// the menu's file wins over `[env]`, and an empty value there unsets.
+fn apply_env(toml: Option<&Path>, table: &std::collections::BTreeMap<String, String>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let preset: std::collections::BTreeSet<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter(|k| k.starts_with("VICTORY_"))
+            .collect();
+        for (key, value) in table {
+            if valid_key(key) && std::env::var_os(key).is_none() {
+                // SAFETY: done at the start of `main`, before any thread of
+                // ours or the title's runs.
+                unsafe { std::env::set_var(key, value) }
+            }
+        }
+        // Beside the toml; without one where the menu saves then
+        // (`VICTORY_HOME`, else `%LOCALAPPDATA%\victory`).
+        if std::env::var_os("VICTORY_MENU_FILE").is_none() {
+            let file = match toml {
+                Some(toml) => Some(toml.parent().map_or_else(
+                    || PathBuf::from("victory-settings.txt"),
+                    |d| d.join("victory-settings.txt"),
+                )),
+                None => home_override()
+                    .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|b| PathBuf::from(b).join("victory")))
+                    .map(|d| d.join("victory-settings.txt")),
+            };
+            if let Some(file) = file {
+                // SAFETY: as above.
+                unsafe { std::env::set_var("VICTORY_MENU_FILE", &file) }
+            }
+        }
+        let Some(file) = std::env::var_os("VICTORY_MENU_FILE") else { return };
+        let Ok(text) = std::fs::read_to_string(&file) else { return };
+        for (key, value) in menu_lines(&text) {
+            if preset.contains(&key) {
+                continue;
+            }
+            // SAFETY: as above.
+            unsafe {
+                if value.is_empty() {
+                    std::env::remove_var(&key);
+                } else {
+                    std::env::set_var(&key, &value);
+                }
+            }
+        }
+    });
+}
+
+/// A switch name: `VICTORY_` and upper-case letters, digits and `_`.
+fn valid_key(k: &str) -> bool {
+    k.starts_with("VICTORY_")
+        && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The `VICTORY_...=value` lines of the menu's file, in order.
+pub fn menu_lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .filter(|(k, _)| valid_key(k))
+        .collect()
+}
+
 /// The config file explicitly named by the environment, if any. An empty
 /// `VICTORY_CONFIG` means unset, like the other path variables.
 fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -131,7 +209,17 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 }
 
 /// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// The folder for everything of ours (settings, caches, saves) when
+/// `VICTORY_HOME` names one (legendary 3cc929c0): for a full C: drive, e.g.
+/// `setx VICTORY_HOME D:\victory`. Else `%LOCALAPPDATA%\victory`.
+pub fn home_override() -> Option<PathBuf> {
+    std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 fn default_dir(name: &str) -> Result<PathBuf> {
+    if let Some(home) = home_override() {
+        return Ok(home.join(name));
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
@@ -144,6 +232,24 @@ fn default_dir(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn menu_lines_keep_only_switches() {
+        let text = "# saved\nVICTORY_ASPECT=21:9\n bad=1\nVICTORY_x=1\nVICTORY_HUD_LINES = \nPATH=x\n";
+        assert_eq!(
+            menu_lines(text),
+            vec![
+                ("VICTORY_ASPECT".to_owned(), "21:9".to_owned()),
+                ("VICTORY_HUD_LINES".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn env_table_parses() {
+        let parsed: FileConfig = toml::from_str("[env]\nVICTORY_DLSS = 'dlaa'\n").unwrap();
+        assert_eq!(parsed.env.get("VICTORY_DLSS").map(String::as_str), Some("dlaa"));
+    }
 
     #[test]
     fn environment_overrides_file() {

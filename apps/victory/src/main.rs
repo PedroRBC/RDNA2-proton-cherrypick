@@ -186,6 +186,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // `[env]` of victory.toml (and the F1 menu's saved settings) first, so
+    // that every switch read below, logging included, sees them; an error
+    // in the file is reported again by the command that needs it.
+    let _ = victory_core::Config::load();
     unsafe {
         std::env::set_var("VKD3D_SHADER_CACHE_PATH", "0");
     }

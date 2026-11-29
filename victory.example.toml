@@ -20,3 +20,9 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# Switches (VICTORY_...) to set at start, as a launcher script would, for a
+# start straight from victory.exe. A variable already set in the environment
+# wins; the F1 menu's victory-settings.txt beside this file wins over [env].
+# [env]
+# VICTORY_NATIVE_INPUT = '1'
