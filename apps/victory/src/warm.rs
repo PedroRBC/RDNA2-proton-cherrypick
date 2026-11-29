@@ -175,7 +175,10 @@ pub fn run(
             if !there {
                 let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
             }
-            if native.is_none() {
+            // One with no host pipeline was left out (by the run's switches)
+            // or refused: not done, so that a warm with other switches
+            // still makes it.
+            if native.is_none() && there {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
         },
