@@ -36,6 +36,8 @@ No game files in here. Bring your own dump.
   - FSR 3 frame generation in the runtime
   - the F1 settings menu
   - any output size and aspect ratio
+  - at 1080p, the HUD and menus at their console size, on a 3840x2160
+    interface plane over the scene (`VICTORY_UI_PLANE=0`: off)
   - native keyboard and mouse with the in-game F4 Controls menu
   - frame pacing, a per-frame CSV and a debug HUD
 
@@ -111,6 +113,7 @@ before `run.conf`, so they go in front of the command:
 | `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
 | `VICTORY_BVH_HARDWARE=1` | Ray tracing with the card's own node test (off here: on RDNA 2 it leaves objects black) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
+| `VICTORY_UI_PLANE=0` | At 1080p, the HUD drawn for 1080 lines (twice as large) instead of on its 4K plane |
 | `KBM=0` | The stand-in pad instead of native keyboard and mouse |
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
 | `LEAVE_OUT=1` / `all` | Skip decal defrag and heat haze (`all`: water lighting too); about +1.5 fps |
@@ -197,6 +200,8 @@ message, with the commit it came from:
   physical page and memcmp fixes.
 - [kcdev1/victory-linux-native](https://github.com/kcdev1/victory-linux-native):
   the launch guard and exact SCC.
+- [Vice-Tay](https://github.com/TaynanGT/Vice-Tay): the 4K interface plane at
+  1080p, by Maksim Gorbunov, after avatarmanz/VIctory-7900XTX#295.
 - [klbf-lab](https://github.com/PastiiJay/klbf-lab) by PastiiJay: loop
   hoisting, the bind filter, the DirectStorage cache (from kroeeee-eeee).
 - [hle-d3d12-amd](https://github.com/LibsMQG/hle-d3d12-amd) (libs),
