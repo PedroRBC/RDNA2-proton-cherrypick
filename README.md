@@ -165,6 +165,15 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_PIPELINE_WATCH=0` | Do not replace pipeline workers that end (watch on by default under Wine) |
 | `VICTORY_TITLE_WATCHDOG=1` | Keep the title's own hang handler (it stores to address 0) |
 | `VICTORY_MENU=0` | Leave the F1 menu out |
+| `VICTORY_QUAD_GUARD=1` | Guard pixel quad reads for glass that flashes colored blocks. Changes the shader cache key |
+| `VICTORY_POOL_MOVE=1` | Recreate active textures outside pool blocks being emptied. `VICTORY_POOL_MOVE_MB` caps the work per second (128 MiB by default) |
+| `VICTORY_PHYS_SPLIT_MB=<MiB>` | Experimental cap on VRAM copies of GPU-read pages the CPU has never touched |
+
+The page mover defaults to a 400 ms interval and a 32 MiB cap per pass
+(`VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB`). The texture pool uses
+`VICTORY_TEXTURE_ROOM_CAP_PERCENT` (92) and `VICTORY_TEXTURE_ROOM_PERCENT` (86).
+`VICTORY_VRAM_BUDGET_MB` overrides the driver budget. Raising it above the
+reported budget requires protecting the title's memory with `dmem.low`.
 
 Starting `victory.exe` without the script? Put switches in the `[env]` table
 of `victory.toml` (see `victory.example.toml`).
@@ -176,7 +185,33 @@ of `victory.toml` (see `victory.example.toml`).
 `deps/<name>`, rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
 
+Rebuild Mesa with `./setup.sh mesa` to pick up RADV page-pool budget
+accounting and NIR descriptor-heap image coherency. Running `./setup.sh vkd3d`
+also updates the DLLs in an existing Wine prefix.
+
 ## Credits
+
+Ports from lobomfz/VIctory-xmem:
+
+- [#44](https://github.com/lobomfz/VIctory-xmem/pull/44) by k-qno1: page
+  migration, RADV budget accounting and tighter texture allocation.
+- [#26](https://github.com/lobomfz/VIctory-xmem/pull/26) by R0dbar: FidelityFX
+  scale validation, build and setup fixes, and shader cache repair.
+- [#27](https://github.com/lobomfz/VIctory-xmem/pull/27),
+  [#34](https://github.com/lobomfz/VIctory-xmem/pull/34) and
+  [#35](https://github.com/lobomfz/VIctory-xmem/pull/35) by SemmerSky:
+  checkout paths with spaces, `MUTE=1` as a launch argument and vkd3d
+  installation into the prefix.
+- [#28](https://github.com/lobomfz/VIctory-xmem/pull/28) by ramc1312,
+  [#31](https://github.com/lobomfz/VIctory-xmem/pull/31) by LOCKhart07 and
+  [#40](https://github.com/lobomfz/VIctory-xmem/pull/40) by grykom: optional
+  quad guard, texture pool compaction and VRAM page copies.
+- [#38](https://github.com/lobomfz/VIctory-xmem/pull/38) by HeroOfOlympus and
+  [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) by auz466: BVH64
+  addressing, hardware RT synchronization and Mesa image coherency.
+- [#3](https://github.com/lobomfz/VIctory-xmem/pull/3) by tbarnavon:
+  optional host command list recycling limit.
+
 
 Base: [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz
 (with its contributors, such as Tom1tk's face fix in #29), on
