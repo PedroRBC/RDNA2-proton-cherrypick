@@ -65,6 +65,11 @@ moves 1–2 fps from run to run with the scene: the draws per frame range from
 - **Stock:** pipeline preparation stops with 29 pipelines the driver refuses
   ("rerun play to resume"), so the game never opens.
 
+These runs come from before lobomfz's hardware ray tracing (`90338ca`). On
+it, single runs on Series X gave about 22 fps with the card's own node test
+(the default), 22 with `VICTORY_PAGES=0` and 23.6 with ray tracing off, at
+the same load; it needs `./setup.sh mesa vkd3d prefix` for the new patches.
+
 No run lost the device, and the GPU was the limit in every one, at 90–97 %
 busy. On a 12 GB card, keep other GPU programs closed.
 
@@ -100,6 +105,8 @@ before `run.conf`, so they go in front of the command:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
+| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `KBM=0` | The stand-in pad instead of native keyboard and mouse |
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
 | `LEAVE_OUT=1` / `all` | Skip decal defrag and heat haze (`all`: water lighting too); about +1.5 fps |
@@ -140,7 +147,7 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_HOIST_LOADS=1` | Hoist loop-invariant loads in shaders that write no memory |
 | `VICTORY_BIND_FILTER=1` | Skip root arguments the host list already holds |
 | `VICTORY_CP_SHARE_ROOTS=1`, `VICTORY_CP_JOIN_SUBMITS=1` | Share identical root signatures; send a joined submission in one call (vkd3d only) |
-| `VICTORY_RT_MISS=1`, `VICTORY_BVH_MISS=1`, `VICTORY_BVH_NO_HIT=1` | Cheaper ray tracing paths, for testing |
+| `VICTORY_RT_MISS=1` | Skip the ray-tracing skinning passes while ray tracing is off, for testing |
 | `VICTORY_SCC_EXACT=1`, `VICTORY_D16_BITS=1`, `VICTORY_E5_ALPHA_ONE=1` | Shader accuracy fixes, for testing |
 | `VICTORY_STAND_IN_REMAKE=0\|1` | Force the RDNA 2 stand-in fix off or on (auto: on with 64-byte descriptors) |
 | `VICTORY_LAUNCH_GUARD=0` | Send zero-group launches to the driver (guard on by default) |
@@ -153,7 +160,8 @@ of `victory.toml` (see `victory.example.toml`).
 
 ## Patches
 
-`patches/` holds what changes in Mesa, vkd3d-proton and Wine. Edit under
+`patches/` holds what changes in Mesa, vkd3d-proton and Wine
+(`<name>.<submodule>.patch`: in a submodule of it). Edit under
 `deps/<name>`, rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
 
