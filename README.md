@@ -113,6 +113,9 @@ before `run.conf`, so they go in front of the command:
 | `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
 | `VICTORY_BVH_HARDWARE=1` | Ray tracing with the card's own node test (off here: on RDNA 2 it leaves objects black) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
+| `VICTORY_EARLY_DEPTH=0` | The early depth test only for the cell-window prepass, as before |
+| `VICTORY_MESH_ONE_DIM=0`, `VICTORY_WAIT_MASK=0`, `VICTORY_THIN_URGENT=0` | Turn off the indirect mesh, masked wait and list-order fixes |
+| `VICTORY_FG_FENCE_WAIT=1` | Frame generation's threads wait on fences instead of spinning |
 | `VICTORY_UI_PLANE=0` | At 1080p, the HUD drawn for 1080 lines (twice as large) instead of on its 4K plane |
 | `KBM=0` | The stand-in pad instead of native keyboard and mouse |
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
@@ -202,6 +205,17 @@ message, with the commit it came from:
   the launch guard and exact SCC.
 - [Vice-Tay](https://github.com/TaynanGT/Vice-Tay): the 4K interface plane at
   1080p, by Maksim Gorbunov, after avatarmanz/VIctory-7900XTX#295.
+- [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) by zeex64: indirect mesh
+  records run as one-dimensional (no more black shore), masked memory waits,
+  submitted lists translated first, early depth wherever asked, DirectStorage
+  ordering and wake-ups, GDK header fixes.
+- [VKtory](https://github.com/vktory6/VKtory): the XMA pump past empty decode
+  steps.
+- [Valhalla-xmem](https://github.com/Skrills68/Valhalla-xmem): frame
+  generation's threads waiting on fences (`VICTORY_FG_FENCE_WAIT=1`).
+- [victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by
+  zocram4cc and AscilCH: 16 MiB helper stacks, g16 gradients, reference-counted
+  APU heap blocks.
 - [klbf-lab](https://github.com/PastiiJay/klbf-lab) by PastiiJay: loop
   hoisting, the bind filter, the DirectStorage cache (from kroeeee-eeee).
 - [hle-d3d12-amd](https://github.com/LibsMQG/hle-d3d12-amd) (libs),
