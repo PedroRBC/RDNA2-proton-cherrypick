@@ -25,8 +25,9 @@ No game files in here. Bring your own dump.
   - `VICTORY_NULL_BUFFER_ZEROS` and `VICTORY_NULL_ROOTS` lost the device in
     8 of 9 runs, against none in 5 with them off.
   - `VICTORY_BVH_HARDWARE` (the ray-tracing node test by the card's own
-    instruction) left the scene's objects black, without textures, and the
-    power lines broken. Ray tracing still runs, with the node test in code.
+    instruction) stays off: on, it measured no faster here. Ray tracing
+    still runs, with the node test in code. Its start-up probe runs in a
+    process of its own: on the title's device it left RDNA 2's scene black.
   - Set any of them to `1` to turn it back on.
 - **About 100 fixes ported** from Coasting, Vertex, legendary, BigCheese,
   VIctory-NVIDIA, dfm, kcdev and klbf-lab. They cover fences, descriptor
@@ -111,7 +112,7 @@ before `run.conf`, so they go in front of the command:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
-| `VICTORY_BVH_HARDWARE=1` | Ray tracing with the card's own node test (off here: on RDNA 2 it leaves objects black) |
+| `VICTORY_BVH_HARDWARE=1` | Ray tracing with the card's own node test; works on RDNA 2, about as fast as the default here |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_EARLY_DEPTH=0` | The early depth test only for the cell-window prepass, as before |
 | `VICTORY_MESH_ONE_DIM=0`, `VICTORY_WAIT_MASK=0`, `VICTORY_THIN_URGENT=0` | Turn off the indirect mesh, masked wait and list-order fixes |
