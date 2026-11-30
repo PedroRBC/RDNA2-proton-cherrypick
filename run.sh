@@ -50,7 +50,6 @@ fi
 export RADV_PERFTEST="${RADV_PERFTEST:+$RADV_PERFTEST,}nosam"
 # The keyboard and mouse below take the one pad the title knows, focused on the game window.
 export VICTORY_ONE_PAD=0 VICTORY_PAD_FOCUS=1
-if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # EARLY_EXTRA=1: also start the pipelines on VIctory-BigCheese's early list at their creation.
 if [ "${EARLY_EXTRA:-0}" = 1 ]; then
   export VICTORY_EARLY_EXTRA=$(win "$root/config/early-pipelines.bigcheese.txt")
@@ -63,6 +62,7 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # Keyboard and mouse (Vertex's native controls): the title's own PC controls in GTA V's PC layout,
 # with modifier combinations (Ctrl+E), the mouse moving the map's cursor as far as it went, WASD
 # panning the map. Keys in local/native-keys.txt (made from config/native-keys.default.txt; read
