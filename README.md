@@ -43,35 +43,30 @@ No game files in here. Bring your own dump.
 | Runtime | Proton-CachyOS 11.0 (slr), Mesa 26.3.1 with xmem's RADV patch |
 | Output | 1920×1080, headless gamescope |
 
-Each run is measured from 20 to 55 s after the world loads. The figures are
-the mean of two runs. The same build moves 1–2 fps from run to run with the
-scene: the draws per frame range from 6.3k to 8.8k, and each 1k costs about
-2 ms.
+Each figure is the mean of two runs, measured from 20 to 55 s after the
+world loads, all on 2026-11-30 with the builds run in turn. The same build
+moves 1–2 fps from run to run with the scene: the draws per frame range from
+7.1k to 8.5k, and each 1k costs about 2 ms.
 
-| Build | Series X, game's scale | Series X, scale 1.0 | Series S, 720p → 1080p (game's FSR) |
-|---|---|---|---|
-| VIctory-xmem `109cdb5`, stock | does not reach the game | — | — |
-| RDNA 2 fixes only (`rdna2-fixes`) | 20.5 | not measured | not measured |
-| This fork, `LOW_MEMORY` still on | 15.8 | not measured | not measured |
-| **This fork, ray tracing on** (run.sh default) | **21.1** | **17.6** | **20.2** |
-| **This fork, ray tracing off** (`VICTORY_BVH_BUILDER=0`) | **22.4** (one run) | not measured | **20.9** |
-| Coasting, local build, for comparison (ray tracing off) | not measured | 18.6 | 22.9 (four runs) |
+| Build | Series X 1080p (game's scale) | Series S 720p → 1080p (game's FSR) |
+|---|---|---|
+| VIctory-xmem `109cdb5`, stock | does not reach the game | does not reach the game |
+| RDNA 2 fixes only (`rdna2-fixes`) | 19.9 | 19.4 |
+| **This fork, ray tracing on** (run.sh default) | **20.6** | **20.4** |
+| **This fork, ray tracing off** | **22.4** | **20.9** |
+| This fork, ray tracing on + CP | 20.9 | 19.8 |
+| This fork, ray tracing off + CP | **23.0** | **20.9** |
 
-The figures come from 2026-11-30, except the `rdna2-fixes` and `LOW_MEMORY`
-rows, which come from earlier runs. No run lost the device, and the GPU was
-the limit in every one, at 92–98 % busy. On a 12 GB card, keep other GPU
-programs closed.
+- **Ray tracing off:** `VICTORY_BVH_BUILDER=0 VICTORY_BVH_IN_PLACE=0`.
+- **CP:** `VICTORY_CP_SHARE_ROOTS=1 VICTORY_CP_JOIN_SUBMITS=1`, with vkd3d's
+  device generated commands off
+  (`VKD3D_DISABLE_EXTENSIONS=VK_EXT_device_generated_commands`), as Coasting
+  runs. In this fork they change less than the run-to-run spread.
+- **Stock:** pipeline preparation stops with 29 pipelines the driver refuses
+  ("rerun play to resume"), so the game never opens.
 
-**Still behind Coasting on Series S.** At the same load (7.6k draws a frame),
-Coasting reaches 22.3 fps, this fork 21.2 with ray tracing off and 19.9 with
-it on. Two things make up the difference, and both are pending work:
-
-1. xmem's `run.sh` turns ray tracing on by default, which costs about
-   1.3 fps on Series S. Coasting leaves it off.
-2. Coasting turns on `VICTORY_CP_SHARE_ROOTS` and `VICTORY_CP_JOIN_SUBMITS`
-   (about 0.6 fps) and runs vkd3d with device generated commands (about
-   0.4 fps). These come from Coasting's GPU-command work, which is not
-   ported yet because xmem rewrote that code.
+No run lost the device, and the GPU was the limit in every one, at 90–97 %
+busy. On a 12 GB card, keep other GPU programs closed.
 
 ## Run
 
@@ -104,7 +99,7 @@ before `run.conf`, so they go in front of the command:
 | `CONSOLE=series-s` | Series S profile |
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
-| `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.7 to +1.3 fps, most on Series S |
+| `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
 | `KBM=0` | The stand-in pad instead of native keyboard and mouse |
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
 | `LEAVE_OUT=1` / `all` | Skip decal defrag and heat haze (`all`: water lighting too); about +1.5 fps |
@@ -144,6 +139,7 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_HOST_EARLY=1` | Make the host GPU before the title starts |
 | `VICTORY_HOIST_LOADS=1` | Hoist loop-invariant loads in shaders that write no memory |
 | `VICTORY_BIND_FILTER=1` | Skip root arguments the host list already holds |
+| `VICTORY_CP_SHARE_ROOTS=1`, `VICTORY_CP_JOIN_SUBMITS=1` | Share identical root signatures; send a joined submission in one call (vkd3d only) |
 | `VICTORY_RT_MISS=1`, `VICTORY_BVH_MISS=1`, `VICTORY_BVH_NO_HIT=1` | Cheaper ray tracing paths, for testing |
 | `VICTORY_SCC_EXACT=1`, `VICTORY_D16_BITS=1`, `VICTORY_E5_ALPHA_ONE=1` | Shader accuracy fixes, for testing |
 | `VICTORY_STAND_IN_REMAKE=0\|1` | Force the RDNA 2 stand-in fix off or on (auto: on with 64-byte descriptors) |
