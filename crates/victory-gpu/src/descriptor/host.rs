@@ -5415,8 +5415,8 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 /// Whether views of buffers that read nothing are views of real buffers of
-/// zeros (`VICTORY_NULL_BUFFER_ZEROS`, on under Wine; =0 off; never
-/// elsewhere): 64 MiB to read, and another 64 MiB for unordered views to
+/// zeros (`VICTORY_NULL_BUFFER_ZEROS=1` under Wine, off by default here;
+/// never elsewhere): 64 MiB to read, and another 64 MiB for unordered views to
 /// write into, never read back.
 ///
 /// Why: the owner's run play-va2 (2026-11-25) lost the device on scalar
@@ -5434,9 +5434,11 @@ fn null_buffer_zeros() -> bool {
     *ON.get_or_init(|| zeros_on(crate::wine::on_wine(), std::env::var_os("VICTORY_NULL_BUFFER_ZEROS").as_deref()))
 }
 
-/// [`null_buffer_zeros`]'s decision: under Wine unless the switch is `0`.
+/// [`null_buffer_zeros`]'s decision: under Wine when the switch is `1`.
 fn zeros_on(wine: bool, switch: Option<&std::ffi::OsStr>) -> bool {
-    wine && switch.is_none_or(|v| v != "0")
+    // Off unless asked for here: on an RX 6700 XT on xmem's records the card
+    // was lost (0x887A0005) within a minute of the world with it, 8 runs of 9.
+    wine && switch.is_some_and(|v| v == "1")
 }
 
 /// The bytes of each buffer of [`null_buffer_zeros`].
@@ -5582,7 +5584,7 @@ mod tests {
     #[test]
     fn null_buffers_read_zeros_only_under_wine() {
         use std::ffi::OsStr;
-        assert!(zeros_on(true, None));
+        assert!(!zeros_on(true, None));
         assert!(zeros_on(true, Some(OsStr::new("1"))));
         assert!(!zeros_on(true, Some(OsStr::new("0"))));
         assert!(!zeros_on(false, None));

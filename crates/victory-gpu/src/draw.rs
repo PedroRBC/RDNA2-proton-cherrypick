@@ -906,8 +906,8 @@ macro_rules! once {
 pub(crate) static NULL_ROOTS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a root constant or shader view with no host copy behind it is
-/// bound to a buffer of zeros (`VICTORY_NULL_ROOTS`, on under Wine with
-/// `VICTORY_NULL_BUFFER_ZEROS`; =0 off; never elsewhere).
+/// bound to a buffer of zeros (`VICTORY_NULL_ROOTS=1` under Wine, with
+/// `VICTORY_NULL_BUFFER_ZEROS=1`; off by default here; never elsewhere).
 ///
 /// Why: left unset, a host root view is whatever the list held, at first
 /// address 0: the shader's scalar loads read GPU address 0 plus their
@@ -916,7 +916,7 @@ pub(crate) static NULL_ROOTS: AtomicU64 = AtomicU64::new(0);
 /// 0xb000.
 pub(crate) fn null_roots_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::wine::on_wine() && std::env::var_os("VICTORY_NULL_ROOTS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::wine::on_wine() && std::env::var_os("VICTORY_NULL_ROOTS").is_some_and(|v| v == "1"))
 }
 
 /// What a root view bound to zeros ([`bind_null_root`]) lacked.
