@@ -680,6 +680,17 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
+/// Every physical page some title view shows, with the addresses of all its
+/// views (a snapshot; `VICTORY_PHYS_SPLIT` experiment).
+pub(crate) fn every_page_shown() -> Vec<Vec<usize>> {
+    views()
+        .pages
+        .values()
+        .filter(|p| !p.shown.is_empty())
+        .map(|p| p.shown.clone())
+        .collect()
+}
+
 /// Every address the title sees the 64 KiB page at `offset` of `section` at.
 pub fn page_shown_at(section: usize, offset: u64) -> Vec<usize> {
     views()

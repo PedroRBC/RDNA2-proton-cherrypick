@@ -164,7 +164,10 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
         };
         let (to, told) = match to {
             Piece::Plain => (dst as usize + done, false),
-            Piece::Through(window) => (window, true),
+            Piece::Through(window) => {
+                crate::um::lazy::split_writing(dst as usize + done, n);
+                (window, true)
+            }
             Piece::Hole => {
                 refused();
                 return false;
