@@ -224,7 +224,7 @@ fn foreground_is_ours() -> bool {
     process == std::process::id()
 }
 
-fn show() {
+fn unhide() {
     if mode_cell().load(Ordering::Relaxed) == MODE_HIDDEN {
         let restore = last_visible_cell().load(Ordering::Relaxed);
         mode_cell().store(restore, Ordering::Relaxed);
@@ -294,13 +294,13 @@ impl Hotkeys {
                     apply(chord);
                 }
             }
-            show();
+            unhide();
             self.chorded = true;
         }
         if !f3 && self.f3 && !self.chorded {
             let cur = mode_cell().load(Ordering::Relaxed);
             if cur == MODE_HIDDEN {
-                show();
+                unhide();
             } else {
                 last_visible_cell().store(cur, Ordering::Relaxed);
                 mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
