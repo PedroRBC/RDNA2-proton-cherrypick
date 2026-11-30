@@ -477,9 +477,12 @@ impl Memory {
 
     fn direct(&self, page: u64) -> bool {
         let at = page * PAGE;
+        // Title memory below 4 GiB reached in place too: `VICTORY_LOW_MEMORY=1`
+        // (off here: on an RX 6700 XT it cost about 5 fps, 20.4 -> 15.8 at
+        // 1080p Series X, against the copies it replaces).
         static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         (page >= 0x1_0000
-            || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_none_or(|v| v != "0")))
+            || *LOW.get_or_init(|| std::env::var_os("VICTORY_LOW_MEMORY").is_some_and(|v| v == "1")))
             && page < u64::from(MEMORY_PAGES) - 1
             && crate::um::covers(at, PAGE)
             && crate::um::placeable(at, PAGE)
