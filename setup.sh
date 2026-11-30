@@ -12,7 +12,6 @@ DXC=(https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2
 DXVK=(https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608)
 D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e0e3eb455f4d00f3b5946/dll/d3dcompiler_47.dll 4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3)
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
-FSR4_DRIVER=(https://loathingKernel.github.io/proton-upscalers/amdxcffx64_v4.1.1_398EA93C15D554EFB7ECE1F4CD057554.xz 4e7dc37aebea3a90e3d3cc43e24cb2b54176b2535315f20dbe63b3b7cfc56b1e)
 
 logged() {
   local log=$deps/$1.log
@@ -204,12 +203,32 @@ step_fsr4() {
   done
   if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
   fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
-  if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll" | sha256sum -c --status 2>/dev/null; then
+  # amdxcffx64.dll only from AMD: AMDXCFFX64=/path/to/amdxcffx64.dll, or the
+  # Adrenalin driver installer (.exe) it ships in. Its AMD signature is checked.
+  local src=${AMDXCFFX64:-} dll=$deps/fsr4/system32/amdxcffx64.dll
+  if [ -n "$src" ]; then
+    if [ ! -f "$src" ]; then echo "AMDXCFFX64=$src: no such file"; exit 1; fi
+    for t in osslsigncode 7z; do command -v "$t" >/dev/null || { echo "install first: $t"; exit 1; }; done
     mkdir -p "$deps/fsr4/system32"
-    echo "fetching amdxcffx64.dll"
-    curl -fL --retry 3 -sS "${FSR4_DRIVER[0]}" | xz -d > "$deps/fsr4/system32/amdxcffx64.dll.part"
-    if ! echo "${FSR4_DRIVER[1]}  $deps/fsr4/system32/amdxcffx64.dll.part" | sha256sum -c --status; then echo "${FSR4_DRIVER[0]} is not the file expected"; exit 1; fi
-    mv "$deps/fsr4/system32/amdxcffx64.dll.part" "$deps/fsr4/system32/amdxcffx64.dll"
+    if [[ $src == *.exe ]]; then
+      local x=$deps/fsr4/driver
+      rm -rf "$x"
+      echo "extracting amdxcffx64.dll from $(basename "$src")"
+      7z x -y -bd -o"$x" "$src" >/dev/null
+      src=$(find "$x" -iname amdxcffx64.dll -printf '%s %p\n' | sort -n | tail -n 1 | cut -d' ' -f2-)
+      if [ -z "$src" ]; then echo "no amdxcffx64.dll in that installer"; rm -rf "$x"; exit 1; fi
+    fi
+    local sig
+    sig=$(osslsigncode verify -in "$src" 2>&1) || { echo "$src: signature does not verify"; echo "$sig" | tail -n 5; rm -rf "$deps/fsr4/driver"; exit 1; }
+    if ! grep -q 'Subject:.*Advanced Micro Devices' <<<"$sig"; then
+      echo "$src: signed, but not by Advanced Micro Devices"; rm -rf "$deps/fsr4/driver"; exit 1
+    fi
+    install -m 644 "$src" "$dll"
+    rm -rf "$deps/fsr4/driver"
+    echo "amdxcffx64.dll: AMD signature ok, sha256 $(sha256sum < "$dll" | cut -d' ' -f1)"
+  elif [ ! -f "$dll" ]; then
+    echo "amdxcffx64.dll comes from AMD's driver: AMDXCFFX64=/path/to/amdxcffx64.dll-or-adrenalin.exe ./setup.sh fsr4"
+    exit 1
   fi
   install -m 644 "$bridge" "$deps/fsr4/system32/amdxc64.dll"
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
