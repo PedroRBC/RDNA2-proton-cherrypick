@@ -72,7 +72,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_ASPECT", label: "ASPECT RATIO", values: &[("16:9", "16:9"), ("21:9", "21:9"), ("4:3", "4:3")], live: false },
     // (Dolores) The output's lines: the HUD is laid out for 2160, so fewer draw it larger
     // (21:9 stops at 1856 lines, 4K's pixels). More lines cost the card more.
-    Item { var: "VICTORY_HUD_LINES", label: "HUD SIZE", values: &[("1440", "LARGE (1440 LINES)"), ("1728", "MEDIUM (1728 LINES)"), ("2160", "NORMAL (2160 LINES)")], live: false },
+    Item { var: "VICTORY_HUD_LINES", label: "HUD SIZE", values: &[("1440", "LARGE (1440 LINES)"), ("2160", "NORMAL (2160 LINES)")], live: false },
 ];
 /// The lines after the folders.
 const ACTIONS: [&str; 3] = ["SAVE FOR NEXT START", "RESET ALL TO PLAY DEFAULTS", "CLOSE"];
