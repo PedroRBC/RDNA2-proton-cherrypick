@@ -1101,6 +1101,11 @@ pub fn start(base: usize) {
         let entries = parse_key_actions(&spec);
         tracing::info!(target: "keyboard_events", keys = entries.len(), "keys stand for the title's actions (sent as each active action's pad source)");
         KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()).entries = entries;
+    } else {
+        // No file named: the default keys built in, as xmem had them.
+        KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()).entries =
+            parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let _ = std::thread::Builder::new().name("menu watch".into()).spawn(move || watch_menus(base));
     }
     if let Ok(spec) = std::env::var("VICTORY_KEY_BINDS") {
         let binds = parse_binds(&spec);
