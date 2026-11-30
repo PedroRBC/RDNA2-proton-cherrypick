@@ -14,6 +14,8 @@
 //! F7 pauses it and starts it again (`VICTORY_FRAMEGEN_PAUSED=1`: it starts
 //! paused). Presents are sent ahead as without it (`VICTORY_FRAMEGEN_AHEAD=0`:
 //! every present with it waits for all the card's work first).
+//! `VICTORY_FG_FENCE_WAIT=1`: the proxy's threads wait on fence events
+//! instead of spinning (off: the SDK's pacing).
 //!
 //! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
 //! interpolated with the scene.
@@ -49,6 +51,11 @@ const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
 const SWAPCHAIN_WAIT: u64 = 0x30007;
 const SWAPCHAIN_VERSION: u64 = 0x3000b;
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12`
+/// (`FFX_API_MAKE_BACKEND_EFFECT_SUB_ID(DX12, FRAMEGENERATIONSWAPCHAIN, 0x08)`).
+const SWAPCHAIN_KEY_VALUE: u64 = 0x30008;
+/// `FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`.
+const KEY_FRAME_PACING: u64 = 2;
 const RGBA8_UNORM: u32 = 10;
 /// Display-resolution motion vectors, motion-vector jitter cancellation,
 /// inverted depth, and infinite depth. The upscale HDR flag is separate.
@@ -143,6 +150,50 @@ struct Configure {
 }
 
 #[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    ptr: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (SDK 2.4.0,
+/// `ffx_framegeneration_api_types.h`).
+#[repr(C)]
+struct PacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_single_object_on_fence: bool,
+}
+
+impl PacingTuning {
+    /// The SDK's defaults (its threads spin for fence values and for the
+    /// pacing target), or with fence waits: the threads that wait for the
+    /// title's frames to finish on the card wait on the fence's event
+    /// instead of spinning (under Wine each turn of that spin is a system
+    /// call: about one core of the CPU went to it). The pacing itself
+    /// still spins: the shown frames keep their timing.
+    const fn with_fence_waits(on: bool) -> Self {
+        Self {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: false,
+            hybrid_spin_time: 2,
+            allow_wait_for_single_object_on_fence: on,
+        }
+    }
+}
+
+/// Whether the proxy's threads wait on fence events instead of spinning
+/// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured).
+fn fence_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FG_FENCE_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[repr(C)]
 struct Prepare {
     header: Header,
     id: u64,
@@ -199,6 +250,15 @@ const _: () = {
     assert!(offset_of!(Create, display) == 20);
     assert!(offset_of!(Create, max_render) == 28);
     assert!(size_of::<Configure>() == 144);
+    // ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 and
+    // FfxApiSwapchainFramePacingTuning (C bools are a byte).
+    assert!(offset_of!(KeyValue, key) == 16);
+    assert!(offset_of!(KeyValue, ptr) == 32);
+    assert!(size_of::<KeyValue>() == 40);
+    assert!(offset_of!(PacingTuning, allow_hybrid_spin) == 8);
+    assert!(offset_of!(PacingTuning, hybrid_spin_time) == 12);
+    assert!(offset_of!(PacingTuning, allow_wait_for_single_object_on_fence) == 16);
+    assert!(size_of::<PacingTuning>() == 20);
     assert!(offset_of!(Configure, generate_callback) == 40);
     assert!(offset_of!(Configure, generate_user) == 48);
     assert!(offset_of!(Configure, enabled) == 56);
@@ -388,6 +448,27 @@ impl Context {
         unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
     }
 
+    /// The proxy's frame pacing: with fence waits ([`PacingTuning`]) or the
+    /// SDK's defaults.
+    fn pace(&self, fence_waits: bool) -> u32 {
+        // (Static: whether the proxy copies the tuning or keeps the pointer,
+        // it stays valid.)
+        static TUNINGS: [PacingTuning; 2] = [
+            PacingTuning::with_fence_waits(false),
+            PacingTuning::with_fence_waits(true),
+        ];
+        let tuning: *const PacingTuning = &TUNINGS[usize::from(fence_waits)];
+        let mut desc = KeyValue {
+            header: header(SWAPCHAIN_KEY_VALUE),
+            key: KEY_FRAME_PACING,
+            value: 0,
+            ptr: tuning.cast_mut().cast(),
+        };
+        // SAFETY: the proxy's context and the matching description; the
+        // tuning is never written and lives as long as the process.
+        unsafe { (self.api.configure)(&mut { self.handle }, &mut desc.header) }
+    }
+
     fn dispatch(&self, desc: &mut Header) -> u32 {
         // SAFETY: our context and the matching description.
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
@@ -535,6 +616,13 @@ impl Presentation {
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
         tracing::info!(provider = proxy.provider(), "FidelityFX frame generation: proxy swap chain");
+        if fence_waits() {
+            let code = proxy.pace(true);
+            tracing::info!(
+                code,
+                "FidelityFX frame generation: the proxy waits on fence events (VICTORY_FG_FENCE_WAIT=1)"
+            );
+        }
         Some((
             swap_chain,
             Self {
