@@ -940,9 +940,11 @@ fn create() -> windows::core::Result<Host> {
         }
         // The console's ray-tracing node test by the card's own instruction,
         // over title memory where the title has it: with the structures in
-        // place, on a card and a driver that have it (`VICTORY_BVH_HARDWARE=0`:
-        // inline code as on any other host).
-        let card_tests = std::env::var_os("VICTORY_BVH_HARDWARE").is_none_or(|v| v != "0")
+        // place, on a card and a driver that have it. Only on request
+        // (`VICTORY_BVH_HARDWARE=1`): on an RX 6700 XT (RDNA 2) it left the
+        // scene's objects black and power lines broken; unset or `0`, inline
+        // code as on any other host.
+        let card_tests = std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "1")
             && crate::memory::in_place()
             && crate::um::card_tests_nodes()
             && node_test::apart();

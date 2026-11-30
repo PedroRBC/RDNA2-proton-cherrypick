@@ -19,11 +19,14 @@ No game files in here. Bring your own dump.
     copied out of the shader-visible heap. The first version of this fix
     was worked out with zocram4cc in
     [Coasting PR #1](https://codeberg.org/erry/coasting/pulls/1).
-- **Three upstream defaults are off here,** because on the RX 6700 XT they
-  cost frames or crashed:
+- **Four upstream defaults are off here,** because on the RX 6700 XT they
+  cost frames, crashed or broke the picture:
   - `VICTORY_LOW_MEMORY` cost about 5 fps (20.4 → 15.8).
   - `VICTORY_NULL_BUFFER_ZEROS` and `VICTORY_NULL_ROOTS` lost the device in
     8 of 9 runs, against none in 5 with them off.
+  - `VICTORY_BVH_HARDWARE` (the ray-tracing node test by the card's own
+    instruction) left the scene's objects black, without textures, and the
+    power lines broken. Ray tracing still runs, with the node test in code.
   - Set any of them to `1` to turn it back on.
 - **About 100 fixes ported** from Coasting, Vertex, legendary, BigCheese,
   VIctory-NVIDIA, dfm, kcdev and klbf-lab. They cover fences, descriptor
@@ -68,10 +71,8 @@ moves 1–2 fps from run to run with the scene: the draws per frame range from
   ("rerun play to resume"), so the game never opens.
 
 These runs come from before lobomfz's hardware ray tracing (`90338ca`), the
-face fix (#29, translator 10) and #17's merge. On
-it, single runs on Series X gave about 22 fps with the card's own node test
-(the default), 22 with `VICTORY_PAGES=0` and 23.6 with ray tracing off, at
-the same load; it needs `./setup.sh mesa vkd3d prefix` for the new patches.
+face fix (#29, translator 10) and #17's merge, which need
+`./setup.sh mesa vkd3d prefix` for the new patches.
 
 No run lost the device, and the GPU was the limit in every one, at 90–97 %
 busy. On a 12 GB card, keep other GPU programs closed.
@@ -108,7 +109,7 @@ before `run.conf`, so they go in front of the command:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing: about +0.5 to +1.8 fps |
-| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_BVH_HARDWARE=1` | Ray tracing with the card's own node test (off here: on RDNA 2 it leaves objects black) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `KBM=0` | The stand-in pad instead of native keyboard and mouse |
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
