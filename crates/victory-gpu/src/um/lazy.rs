@@ -140,6 +140,17 @@ pub(super) fn probe_card(um: &Um) -> bool {
     kept
 }
 
+/// `HIDDEN` for a page the card has not been shown yet, or 0 when the card's
+/// own node test is asked for (`VICTORY_BVH_HARDWARE=1`): that test reads
+/// title memory at the card's addresses, past the directory and faults that
+/// reveal a hidden page, so it would read zeros there.
+fn hidden() -> u32 {
+    static NODE_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *NODE_TEST
+        .get_or_init(|| std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "1"));
+    if on { 0 } else { HIDDEN }
+}
+
 fn wanted(page: usize) -> bool {
     WANT[page / 64].load(Ordering::Acquire) & 1 << (page % 64) != 0
 }
@@ -489,7 +500,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .take_while(|&i| kind(i) == (touched, seen))
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
-        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { HIDDEN };
+        let protection = if touched { READ_WRITE } else { 0 } | if seen { 0 } else { hidden() };
         let shown = super::map(id, from, n * K64, base, protection);
         if shown {
             split_bound(id, from, n * K64, base, &was[k..k + n], &mut back);
@@ -644,7 +655,7 @@ fn make(entry: u64, base: usize) -> bool {
     if !reserve(base) {
         return false;
     }
-    let protection = READ_WRITE | if entry & SEEN == 0 { HIDDEN } else { 0 };
+    let protection = READ_WRITE | if entry & SEEN == 0 { hidden() } else { 0 };
     if !um.show_as(memory, (entry >> INDEX) * K64 as u64, K64, base, protection) {
         unsafe {
             mem::VirtualFree(
