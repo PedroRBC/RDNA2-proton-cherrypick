@@ -9,13 +9,15 @@ No game files in here. Bring your own dump.
 
 ## What is different from VIctory-xmem
 
-- **It runs on RDNA 2.** Stock xmem does not get into the game on an
-  RX 6700 XT. Two fixes are needed, and they are also offered upstream in
-  [lobomfz/VIctory-xmem#17](https://github.com/lobomfz/VIctory-xmem/pull/17):
-  - `victory warm` no longer waits forever for pipelines the driver refuses.
-  - A stand-in descriptor is made again instead of copied out of the
-    shader-visible heap. RDNA 2's 64-byte descriptors made that copy fail.
-    This is the fix worked out with zocram4cc in
+- **RDNA 2 support went upstream.** xmem before `baf0468` did not get into
+  the game on an RX 6700 XT. The two fixes from this fork were merged in
+  [lobomfz/VIctory-xmem#17](https://github.com/lobomfz/VIctory-xmem/pull/17),
+  and lobomfz made both better, so this fork now uses his version:
+  - `victory warm` records each pipeline the driver refuses by name and
+    skips it after two refused runs, until the driver or translator changes.
+  - A stand-in descriptor is always made again, on every card, instead of
+    copied out of the shader-visible heap. The first version of this fix
+    was worked out with zocram4cc in
     [Coasting PR #1](https://codeberg.org/erry/coasting/pulls/1).
 - **Three upstream defaults are off here,** because on the RX 6700 XT they
   cost frames or crashed:
@@ -50,8 +52,8 @@ moves 1–2 fps from run to run with the scene: the draws per frame range from
 
 | Build | Series X 1080p (game's scale) | Series S 720p → 1080p (game's FSR) |
 |---|---|---|
-| VIctory-xmem `109cdb5`, stock | does not reach the game | does not reach the game |
-| RDNA 2 fixes only (`rdna2-fixes`) | 19.9 | 19.4 |
+| VIctory-xmem `109cdb5`, before #17 | does not reach the game | does not reach the game |
+| RDNA 2 fixes only (#17 as first sent) | 19.9 | 19.4 |
 | **This fork, ray tracing on** (run.sh default) | **20.6** | **20.4** |
 | **This fork, ray tracing off** | **22.4** | **20.9** |
 | This fork, ray tracing on + CP | 20.9 | 19.8 |
@@ -65,7 +67,8 @@ moves 1–2 fps from run to run with the scene: the draws per frame range from
 - **Stock:** pipeline preparation stops with 29 pipelines the driver refuses
   ("rerun play to resume"), so the game never opens.
 
-These runs come from before lobomfz's hardware ray tracing (`90338ca`). On
+These runs come from before lobomfz's hardware ray tracing (`90338ca`), the
+face fix (#29, translator 10) and #17's merge. On
 it, single runs on Series X gave about 22 fps with the card's own node test
 (the default), 22 with `VICTORY_PAGES=0` and 23.6 with ray tracing off, at
 the same load; it needs `./setup.sh mesa vkd3d prefix` for the new patches.
@@ -149,7 +152,6 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_CP_SHARE_ROOTS=1`, `VICTORY_CP_JOIN_SUBMITS=1` | Share identical root signatures; send a joined submission in one call (vkd3d only) |
 | `VICTORY_RT_MISS=1` | Skip the ray-tracing skinning passes while ray tracing is off, for testing |
 | `VICTORY_SCC_EXACT=1`, `VICTORY_D16_BITS=1`, `VICTORY_E5_ALPHA_ONE=1` | Shader accuracy fixes, for testing |
-| `VICTORY_STAND_IN_REMAKE=0\|1` | Force the RDNA 2 stand-in fix off or on (auto: on with 64-byte descriptors) |
 | `VICTORY_LAUNCH_GUARD=0` | Send zero-group launches to the driver (guard on by default) |
 | `VICTORY_PIPELINE_WATCH=0` | Do not replace pipeline workers that end (watch on by default under Wine) |
 | `VICTORY_TITLE_WATCHDOG=1` | Keep the title's own hang handler (it stores to address 0) |
@@ -167,7 +169,8 @@ of `victory.toml` (see `victory.example.toml`).
 
 ## Credits
 
-Base: [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz, on
+Base: [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz
+(with its contributors, such as Tom1tk's face fix in #29), on
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors.
 
 Commits here keep their authors: PedroRBC, zocram4cc, EatCodeSleep2, avt0m4t
