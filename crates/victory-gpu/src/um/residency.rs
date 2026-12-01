@@ -69,6 +69,7 @@ const HEATED: usize = 8;
 const NOT_PLACED: usize = 9;
 const HELD_BACK: usize = 10;
 const FREE_MB: usize = 11;
+const UP_SEEN: usize = 12;
 
 struct Paged {
     window: usize,
@@ -103,7 +104,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -493,7 +494,14 @@ fn tick(ticks: u64) {
     let live = LIVE_VRAM.load(Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
+    // Below the heat: pages the card has asked for by address (`lazy::want`,
+    // descriptors, records, mirrors, ranges of 64 MiB and more that `heat`
+    // leaves out) and the CPU never touched; they go up after the warm ones.
+    let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
+    let pass = ticks.is_multiple_of(wave());
+    let pass_budget = most();
+    let want_seen = pass && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -520,6 +528,19 @@ fn tick(ticks: u64) {
             if age > 1 || hits < WARM {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+                }
+                if want_seen
+                    && !combined
+                    && seen.len() < pass_budget
+                    && flags & (CROWDED | RETIRED | STRIKES) == 0
+                    && paged.quiet[index].load(Ordering::Relaxed) == 0
+                    && seen_untouched(paged, index)
+                {
+                    seen.push(Move {
+                        id: *id,
+                        index,
+                        weight: 0,
+                    });
                 }
                 continue;
             }
@@ -559,10 +580,10 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(wave()) {
+    if !pass {
         return;
     }
-    let mut budget = most();
+    let mut budget = pass_budget;
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
         let runs = runs(moves, most.min(*budget));
@@ -596,7 +617,11 @@ fn tick(ticks: u64) {
             most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut budget) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
-        planned(up, most, true, UP, &mut budget);
+        let warm = planned(up, most, true, UP, &mut budget) as usize;
+        let left = most.saturating_sub(warm);
+        if !seen.is_empty() && left != 0 && budget != 0 {
+            planned(seen, left, true, UP_SEEN, &mut budget);
+        }
     }
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
@@ -667,6 +692,17 @@ fn touched_by_processor(paged: &Paged, index: usize) -> bool {
         .any(|view| lazy::state(view) != lazy::Kind::Pending)
 }
 
+fn seen_untouched(paged: &Paged, index: usize) -> bool {
+    let mut any_seen = false;
+    for view in paged.views_of(index) {
+        match lazy::untouched_seen(view) {
+            Some(seen) => any_seen |= seen,
+            None => return false,
+        }
+    }
+    any_seen
+}
+
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
@@ -719,12 +755,13 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up, {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
         n[FREE_MB],
-        n[UP],
+        n[UP] + n[UP_SEEN],
+        n[UP_SEEN],
         n[DOWN_COLD],
         n[DOWN_ROOM],
         n[DOWN_TOUCHED],

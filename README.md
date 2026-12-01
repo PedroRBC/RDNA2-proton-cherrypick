@@ -167,7 +167,10 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_MENU=0` | Leave the F1 menu out |
 | `VICTORY_QUAD_GUARD=1` | Guard pixel quad reads for glass that flashes colored blocks. Changes the shader cache key |
 | `VICTORY_POOL_MOVE=1` | Recreate active textures outside pool blocks being emptied. `VICTORY_POOL_MOVE_MB` caps the work per second (128 MiB by default) |
-| `VICTORY_PHYS_SPLIT_MB=<MiB>` | Experimental cap on VRAM copies of GPU-read pages the CPU has never touched |
+
+The page mover gives previously read GPU pages that the CPU has never
+touched a chance to move to VRAM after hot pages. This replaces the old
+`VICTORY_PHYS_SPLIT_MB` option.
 
 The page mover defaults to a 400 ms interval and a 32 MiB cap per pass
 (`VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB`). The texture pool uses
@@ -202,10 +205,11 @@ Ports from lobomfz/VIctory-xmem:
   [#35](https://github.com/lobomfz/VIctory-xmem/pull/35) by SemmerSky:
   checkout paths with spaces, `MUTE=1` as a launch argument and vkd3d
   installation into the prefix.
-- [#28](https://github.com/lobomfz/VIctory-xmem/pull/28) by ramc1312,
-  [#31](https://github.com/lobomfz/VIctory-xmem/pull/31) by LOCKhart07 and
-  [#40](https://github.com/lobomfz/VIctory-xmem/pull/40) by grykom: optional
-  quad guard, texture pool compaction and VRAM page copies.
+- [#28](https://github.com/lobomfz/VIctory-xmem/pull/28) by ramc1312
+  and [#31](https://github.com/lobomfz/VIctory-xmem/pull/31) by LOCKhart07:
+  optional quad guard and texture pool compaction.
+- [#40](https://github.com/lobomfz/VIctory-xmem/pull/40) by grykom and
+  lobomfz: page residency for GPU-read pages the CPU has never touched.
 - [#38](https://github.com/lobomfz/VIctory-xmem/pull/38) by HeroOfOlympus and
   [#43](https://github.com/lobomfz/VIctory-xmem/pull/43) by auz466: BVH64
   addressing, hardware RT synchronization and Mesa image coherency.
