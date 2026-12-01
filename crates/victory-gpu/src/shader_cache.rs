@@ -115,6 +115,16 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Switches added since, in the key only when set: unset, the key
+        // is what it was before them.
+        for name in ["VICTORY_CODE_TABLE_END", "VICTORY_BVH_CLUSTER"] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
