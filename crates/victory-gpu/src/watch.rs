@@ -2652,7 +2652,6 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    crate::um::lazy::split_card_wrote(at, len);
     let end = at.saturating_add(len);
     let first = at / BLOCK;
     let last = end.div_ceil(BLOCK);

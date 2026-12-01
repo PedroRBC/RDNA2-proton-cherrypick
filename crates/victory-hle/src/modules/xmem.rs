@@ -535,7 +535,6 @@ impl Section {
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
-        victory_gpu::um::lazy::split_writing_physical(self.um, index, n);
         let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
         home.settled = true;
         (index + n <= self.pages && home.window != 0).then(|| home.window + index * PAGE)

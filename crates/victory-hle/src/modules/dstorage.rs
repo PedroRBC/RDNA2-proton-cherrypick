@@ -1871,7 +1871,6 @@ fn into_bound(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    victory_gpu::um::lazy::split_writing(at, len);
     let window = victory_gpu::um::lazy::linear(at, len)
         .filter(|&window| !victory_gpu::um::window_on_card(window, len));
     let filled = match window {
