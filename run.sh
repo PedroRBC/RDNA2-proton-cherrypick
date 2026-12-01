@@ -23,6 +23,8 @@ for dev in /sys/bus/pci/devices/*; do
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+# Measured 01/12 (Series X, RX 6700 XT): 18.4 -> 21.0-22.0 FPS. The old behaviour: VICTORY_LATE_MOST=256 VICTORY_TITLE_VRAM_MB=1024.
+export VICTORY_LATE_MOST=512 VICTORY_TITLE_VRAM_MB=4096
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")

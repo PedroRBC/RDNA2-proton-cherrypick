@@ -245,6 +245,8 @@ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
+/// What `VICTORY_TITLE_VRAM_MB` leaves the host at least, of what the CPU reaches.
+const CARD_KEPT_FOR_HOST_AT_LEAST: u64 = 4 << 30;
 
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -507,12 +509,29 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
+    // On a card of 12 GB the formula leaves the title its floor of 1 GiB;
+    // `VICTORY_TITLE_VRAM_MB` names the room instead (read once: `load`).
+    let room = match std::env::var("VICTORY_TITLE_VRAM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(mb) => {
+            let room = mb
+                .saturating_mul(1 << 20)
+                .min(reached.saturating_sub(CARD_KEPT_FOR_HOST_AT_LEAST))
+                .max(CARD_FOR_TITLE_AT_LEAST);
+            tracing::info!(
+                asked_mb = mb,
+                card_mb_for_title = room >> 20,
+                "unified memory: the card's room for title memory set by VICTORY_TITLE_VRAM_MB"
+            );
+            room
+        }
+        None => reached
             .saturating_sub(CARD_KEPT_FOR_HOST)
             .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    };
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {
