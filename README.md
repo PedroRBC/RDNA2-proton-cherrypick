@@ -52,36 +52,46 @@ No game files in here. Bring your own dump.
 | CPU / GPU / RAM | Ryzen 5 5600, RX 6700 XT 12 GB, 31 GB |
 | System | CachyOS, kernel 7.3 |
 | Runtime | Proton-CachyOS 11.0 (slr), Mesa 26.3.1 with xmem's RADV patch |
-| Output | 1920×1080, headless gamescope |
+| Output | 1920×1080 |
 
-Each figure is the mean of two runs, measured from 20 to 55 s after the
-world loads, all on 2026-11-30 with the builds run in turn. The same build
-moves 1–2 fps from run to run with the scene: the draws per frame range from
-7.1k to 8.5k, and each 1k costs about 2 ms.
+Series X at 1920×1080, frame generation off. Each figure is the mean
+of the game's frame-rate samples from 20 to 55 s after the world loads,
+all on 2026-11-30.
 
-| Build | Series X 1080p (game's scale) | Series S 720p → 1080p (game's FSR) |
+| Build | FPS | Runs |
 |---|---|---|
-| VIctory-xmem `109cdb5`, before #17 | does not reach the game | does not reach the game |
-| RDNA 2 fixes only (#17 as first sent) | 19.9 | 19.4 |
-| **This fork, ray tracing on** (run.sh default) | **20.6** | **20.4** |
-| **This fork, ray tracing off** | **22.4** | **20.9** |
-| This fork, ray tracing on + CP | 20.9 | 19.8 |
-| This fork, ray tracing off + CP | **23.0** | **20.9** |
+| **This fork, ray tracing on** (run.sh default, `322722ad`) | **21.2** | 2 |
+| **This fork, ray tracing off** | **24.7** | 1 |
+| With #40's seen pages on (`VICTORY_PAGES_SEEN=1`, `52c14e6c`) | 18.0 | 3 |
+| Before #40 (`d8f8706e`) | 20.7 | 2 |
 
 - **Ray tracing off:** `VICTORY_BVH_BUILDER=0 VICTORY_BVH_IN_PLACE=0`.
+- The same build moves 1–2 fps from run to run with the scene; the runs
+  above drew 6.5k to 8.4k draws per frame.
+
+No run lost the device. The GPU was 86–92 % busy with the seen pages off.
+On a 12 GB card, keep other GPU programs closed.
+
+### Earlier runs
+
+Series X at 1080p (the game's scale), mean of two runs, before lobomfz's
+hardware ray tracing (`90338ca`), the face fix (#29) and #17's merge.
+
+| Build | FPS |
+|---|---|
+| VIctory-xmem `109cdb5`, before #17 | does not reach the game |
+| RDNA 2 fixes only (#17 as first sent) | 19.9 |
+| This fork, ray tracing on | 20.6 |
+| This fork, ray tracing off | 22.4 |
+| This fork, ray tracing on + CP | 20.9 |
+| This fork, ray tracing off + CP | 23.0 |
+
 - **CP:** `VICTORY_CP_SHARE_ROOTS=1 VICTORY_CP_JOIN_SUBMITS=1`, with vkd3d's
   device generated commands off
   (`VKD3D_DISABLE_EXTENSIONS=VK_EXT_device_generated_commands`), as Coasting
   runs. In this fork they change less than the run-to-run spread.
 - **Stock:** pipeline preparation stops with 29 pipelines the driver refuses
   ("rerun play to resume"), so the game never opens.
-
-These runs come from before lobomfz's hardware ray tracing (`90338ca`), the
-face fix (#29, translator 10) and #17's merge, which need
-`./setup.sh mesa vkd3d prefix` for the new patches.
-
-No run lost the device, and the GPU was the limit in every one, at 90–97 %
-busy. On a 12 GB card, keep other GPU programs closed.
 
 ## Run
 
@@ -110,7 +120,7 @@ before `run.conf`, so they go in front of the command:
 
 | Option | Effect |
 |---|---|
-| `NATIVE=1` | 1920×1080 output, render scale 1.0 (what the table above uses) |
+| `NATIVE=1` | 1920×1080 output, render scale 1.0 (the scene at native 1080p) |
 | `CONSOLE=series-s` | Series S profile |
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
