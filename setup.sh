@@ -165,11 +165,11 @@ step_wine() {
       echo "note: patches/wine.patch does not apply to $ref (newer Wine 11.x already refactored mapped views); using system wineserver"
       git -C "$dir" reset -q --hard
       # Nothing applied, nothing to keep: the next run must not see the old patch as edits.
-      git -C "$dir" diff HEAD > "$dir/.git/um-patch"
+      patched "$dir" > "$dir/.git/um-patch"
       rm -rf "$b"
       return
     fi
-    git -C "$dir" diff HEAD > "$dir/.git/um-patch"
+    patched "$dir" > "$dir/.git/um-patch"
     echo "$stamp" > "$dir/.git/um-stamp"
   fi
   if [ "$(cat "$b/version" 2>/dev/null)" != "$ver" ]; then rm -rf "$b"; fi
