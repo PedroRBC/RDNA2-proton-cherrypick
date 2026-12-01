@@ -19,7 +19,7 @@ No game files in here. Bring your own dump.
     copied out of the shader-visible heap. The first version of this fix
     was worked out with zocram4cc in
     [Coasting PR #1](https://codeberg.org/erry/coasting/pulls/1).
-- **Four upstream defaults are off here,** because on the RX 6700 XT they
+- **Five upstream defaults are off here,** because on the RX 6700 XT they
   cost frames, crashed or broke the picture:
   - `VICTORY_LOW_MEMORY` cost about 5 fps (20.4 → 15.8).
   - `VICTORY_NULL_BUFFER_ZEROS` and `VICTORY_NULL_ROOTS` lost the device in
@@ -28,6 +28,9 @@ No game files in here. Bring your own dump.
     instruction) stays off: on, it measured no faster here. Ray tracing
     still runs, with the node test in code. Its start-up probe runs in a
     process of its own: on the title's device it left RDNA 2's scene black.
+  - `VICTORY_PAGES_SEEN` (from [#40](https://github.com/lobomfz/VIctory-xmem/pull/40))
+    cost about 3 fps (21.2 → 18.0 on Series X): about a third of the pages
+    it moved to VRAM came back down when the CPU touched them.
   - Set any of them to `1` to turn it back on.
 - **About 100 fixes ported** from Coasting, Vertex, legendary, BigCheese,
   VIctory-NVIDIA, dfm, kcdev and klbf-lab. They cover fences, descriptor
@@ -168,9 +171,9 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_QUAD_GUARD=1` | Guard pixel quad reads for glass that flashes colored blocks. Changes the shader cache key |
 | `VICTORY_POOL_MOVE=1` | Recreate active textures outside pool blocks being emptied. `VICTORY_POOL_MOVE_MB` caps the work per second (128 MiB by default) |
 
-The page mover gives previously read GPU pages that the CPU has never
-touched a chance to move to VRAM after hot pages. This replaces the old
-`VICTORY_PHYS_SPLIT_MB` option.
+With `VICTORY_PAGES_SEEN=1`, the page mover also moves GPU-read pages the
+CPU has never touched to VRAM, after hot pages. It replaces the old
+`VICTORY_PHYS_SPLIT_MB` option and is off here (see above).
 
 The page mover defaults to a 400 ms interval and a 32 MiB cap per pass
 (`VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB`). The texture pool uses

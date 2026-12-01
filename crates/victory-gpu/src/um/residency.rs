@@ -501,7 +501,7 @@ fn tick(ticks: u64) {
     let pressed = free < LOW || live > room;
     let pass = ticks.is_multiple_of(wave());
     let pass_budget = most();
-    let want_seen = pass && !pressed && moves();
+    let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -701,6 +701,14 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
         }
     }
     any_seen
+}
+
+/// `VICTORY_PAGES_SEEN=1`: pages the card was shown and the CPU never touched
+/// go up too, after the warm ones. Off here: on the RX 6700 XT about a third
+/// of them came back down when the CPU touched them, 21.2 -> 18.0 fps.
+fn seen_moves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1"))
 }
 
 fn moves() -> bool {
