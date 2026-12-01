@@ -180,6 +180,10 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_MENU=0` | Leave the F1 menu out |
 | `VICTORY_QUAD_GUARD=1` | Guard pixel quad reads for glass that flashes colored blocks. Changes the shader cache key |
 | `VICTORY_POOL_MOVE=1` | Recreate active textures outside pool blocks being emptied. `VICTORY_POOL_MOVE_MB` caps the work per second (128 MiB by default) |
+| `VICTORY_LATE_MOST=<n>` | Host lists in flight before a submission waits for them (256; 64 to 1024). `run.sh` sets 512 |
+| `VICTORY_TITLE_VRAM_MB=<MB>` | The title's room in VRAM (by default the CPU-visible VRAM minus 12 GiB, at least 1 GiB: 1 GiB on a 12 GB card). `run.sh` sets 4096: 18.4 → 21.0 fps with 512 lists on Series X |
+| `VICTORY_KEEP_GPU_WRITTEN=0` | Uploads may land over texture levels the GPU copied into: the old confetti on faces, tattoos and shirts ([#47](https://github.com/lobomfz/VIctory-xmem/pull/47); on by default) |
+| `VICTORY_CODE_TABLE_END=1`, `VICTORY_BVH_CLUSTER=1` | Smaller constant tables in some compute shaders (dfm); ray-tracing nodes read once, in the lanes that test them (ReVIctory). No gain measured here. Changes the shader cache key |
 
 With `VICTORY_PAGES_SEEN=1`, the page mover also moves GPU-read pages the
 CPU has never touched to VRAM, after hot pages. It replaces the old
