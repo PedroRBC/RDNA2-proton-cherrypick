@@ -2308,6 +2308,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// The host copies this list's copies and resolves write, each with the
+    /// subresources as [`crate::texture::GpuWritten::record`] gave them:
+    /// told to the host copy once more when the list is submitted
+    /// ([`HostList::copied_into`]).
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -6082,6 +6087,20 @@ impl HostList {
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
+    /// A copy or resolve this list records writes `written` of host copy
+    /// `copy` ([`crate::texture::note_gpu_written`]): told to it when the
+    /// list is submitted, once the list's own uploads are decided. The list
+    /// holds the host copy until it is reset, as it does every texture it
+    /// names.
+    pub(crate) fn copied_into(&self, copy: std::sync::Arc<crate::resource::HostTexture>, written: u64) {
+        let mut deferred = self.deferred();
+        match deferred.copied_into.last_mut() {
+            // (A bake copies level after level into one texture.)
+            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
+            _ => deferred.copied_into.push((copy, written)),
+        }
+    }
+
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred()
             .copies
@@ -6248,6 +6267,14 @@ impl HostList {
             if let Some(first_upload) = upload.finish_refresh() {
                 uploads.push((upload, first_upload));
             }
+        }
+        // What this list's copies and resolves write is written for the lists
+        // submitted after it: their uploads leave those levels out. Told only
+        // now: this list's own uploads, decided above, run on its prelude,
+        // before its copies. (A list submitted again tells it again, which
+        // changes nothing.)
+        for (copy, written) in &self.deferred().copied_into {
+            copy.gpu_written.submit(*written);
         }
         uploads
     }
