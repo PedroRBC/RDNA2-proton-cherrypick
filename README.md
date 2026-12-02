@@ -7,6 +7,16 @@ the message, and the original author kept.
 
 No game files in here. Bring your own dump.
 
+## Where it lives
+
+The same repository, kept identical, in three places:
+
+- GitHub: https://github.com/PedroRBC/RDNA2-proton-cherrypick
+- Codeberg: https://codeberg.org/PRBC/RDNA2-proton-cherrypick
+- Radicle: `rad:z3SLhwqYZdMrNrE2gpEB1ophkirCk`
+  ([web view](https://radicle.network/nodes/iris.radicle.network/rad:z3SLhwqYZdMrNrE2gpEB1ophkirCk);
+  `rad clone rad:z3SLhwqYZdMrNrE2gpEB1ophkirCk`)
+
 ## What is different from VIctory-xmem
 
 - **RDNA 2 support went upstream.** xmem before `baf0468` did not get into
