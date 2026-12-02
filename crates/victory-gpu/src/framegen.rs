@@ -17,14 +17,17 @@
 //! `VICTORY_FG_FENCE_WAIT=1`: the proxy's threads wait on fence events
 //! instead of spinning (off: the SDK's pacing).
 //!
-//! shortcut: an RGBA8 swap chain only; no HUD-less colour, so the UI is
-//! interpolated with the scene.
+//! An RGBA8 swap chain is required. `VICTORY_FRAMEGEN_UI=1` lets the proxy
+//! compose a separate interface plane over the interpolated scene.
+
+mod ui;
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, ID3D12CommandQueue, ID3D12Device};
@@ -376,7 +379,7 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
 
 /// Whether frame generation is on (its DLL loaded).
 pub(crate) fn enabled() -> bool {
-    API.get().is_some()
+    API.get().is_some() && !proxy_failed()
 }
 
 /// With frame generation the present's list is sent ahead like any other
@@ -502,6 +505,15 @@ struct Generator {
 /// F7 pauses frame generation and starts it again. The proxy swap chain
 /// stays, so a paused present is an ordinary one (as with no upscaled frame).
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static PROXY_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn proxy_failed() -> bool {
+    PROXY_FAILED.load(Ordering::Acquire)
+}
+
+pub(crate) fn give_up_proxy() {
+    PROXY_FAILED.store(true, Ordering::Release);
+}
 
 /// Whether F7 has paused frame generation. It starts paused with
 /// `VICTORY_FRAMEGEN_PAUSED=1` (F7 turns it on).
@@ -577,6 +589,7 @@ pub(crate) struct Presentation {
     base_presents: u32,
     logged: bool,
     presents: u64,
+    ui: ui::Ui,
 }
 
 impl Presentation {
@@ -637,6 +650,7 @@ impl Presentation {
                 base_presents: 0,
                 logged: false,
                 presents: 0,
+                ui: ui::Ui::default(),
             },
         ))
     }
@@ -655,6 +669,35 @@ impl Presentation {
         }
         let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
         self.armed = false;
+    }
+
+    pub(crate) fn generating(&self) -> bool {
+        self.armed
+            && self.generator.as_ref().is_some_and(|g| {
+                g.generated.load(Ordering::Relaxed) > 0 && g.error.load(Ordering::Relaxed) == OK
+            })
+    }
+
+    pub(crate) fn generated_count(&self) -> u64 {
+        self.generator.as_ref().map_or(0, |g| g.generated.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn ui_plane(
+        &mut self,
+        host: &crate::host::Host,
+        list: &HostList,
+        slot: usize,
+        overlay: Option<(
+            &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+        )>,
+        display: (u32, u32),
+    ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        self.ui.record(&self.proxy, host, list, slot, overlay, display)
+    }
+
+    pub(crate) fn clear_ui(&mut self) -> bool {
+        self.ui.clear(&self.proxy)
     }
 
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
@@ -691,8 +734,8 @@ impl Presentation {
         poll_key();
         self.presents += 1;
         if self.presents == 600 && !EVER.load(Ordering::Relaxed) {
-            tracing::warn!(
-                "FidelityFX frame generation: 600 presents and no FidelityFX upscale from the title; nothing to generate from"
+            tracing::info!(
+                "FidelityFX frame generation: still waiting for the title's first FidelityFX frame after 600 presents"
             );
         }
         if paused() {
@@ -815,6 +858,7 @@ impl Presentation {
         if error != OK {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
             self.disable(chain);
+            give_up_proxy();
         } else if !self.logged && self.continuous >= 2 && g.generated.load(Ordering::Relaxed) >= 3 {
             let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
             // SAFETY: a live proxy swap chain with completed presents.
@@ -830,6 +874,75 @@ impl Presentation {
             );
             self.logged = true;
         }
+    }
+}
+
+/// Timing of render-thread presents. DXGI timestamps refer to the displayed
+/// present reported by the swap chain, when the platform exposes them.
+#[derive(Default)]
+pub(crate) struct PresentTiming {
+    last: Option<Instant>,
+    displayed: Option<(u32, i64)>,
+    rendered: u64,
+}
+
+impl PresentTiming {
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PRESENT_TIMING"))
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        frame: u64,
+        start: Instant,
+        status: windows::core::HRESULT,
+        generated: u64,
+        generation_armed: bool,
+    ) {
+        let done = Instant::now();
+        let interval_us = self
+            .last
+            .map(|last| done.duration_since(last).as_micros() as u64);
+        if status == windows::Win32::Foundation::S_OK {
+            self.last = Some(done);
+            self.rendered += 1;
+        } else {
+            self.last = None;
+        }
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: a live swap chain and a writable statistics structure.
+        let have_stats = unsafe { chain.GetFrameStatistics(&mut stats) }.is_ok();
+        let mut displayed = None;
+        let mut display_interval_qpc = None;
+        if have_stats {
+            let now = (stats.PresentCount, stats.SyncQPCTime);
+            if self.displayed != Some(now) {
+                if let Some((count, qpc)) = self.displayed
+                    && now.0 > count
+                    && now.1 > qpc
+                {
+                    displayed = Some(now.0 - count);
+                    display_interval_qpc = Some(now.1 - qpc);
+                }
+                self.displayed = Some(now);
+            }
+        } else {
+            self.displayed = None;
+        }
+        tracing::info!(
+            frame,
+            rendered = self.rendered,
+            status = status.0,
+            blocked_us = done.duration_since(start).as_micros() as u64,
+            ?interval_us,
+            generated,
+            generation_armed,
+            ?displayed,
+            ?display_interval_qpc,
+            "present timing"
+        );
     }
 }
 

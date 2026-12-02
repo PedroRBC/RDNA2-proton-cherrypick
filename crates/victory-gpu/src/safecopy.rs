@@ -12,6 +12,7 @@
 //! to its failing exit.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 std::arch::global_asm!(
     ".globl victory_safe_copy",
@@ -150,12 +151,11 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
         let (from, n) = run(src as usize + done, len - done);
         let (to, m) = run(dst as usize + done, len - done);
         let n = n.min(m);
-        let from = match from {
-            Piece::Plain => src as usize + done,
+        let (from, through) = match from {
+            Piece::Plain => (src as usize + done, false),
             Piece::Through(window) => {
                 read_through(n);
-                crate::um::residency::read_through(src as usize + done, n);
-                window
+                (window, true)
             }
             Piece::Hole => {
                 refused();
@@ -173,6 +173,9 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
         if unsafe { victory_safe_copy(to as *mut u8, from as *const u8, n) } == 0 {
             return false;
         }
+        if through {
+            crate::um::residency::read_through(src as usize + done, n);
+        }
         if told {
             wrote_through(n);
             crate::watch::written_through(dst as usize + done, n);
@@ -184,8 +187,13 @@ unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
 
 pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use crate::um::lazy::{Piece, read_through, refused, run};
+    let streaming = streaming_card_read();
     if !crate::um::lazy::touches(src as usize, len) {
-        return unsafe { read_wc_at(dst, src, len) };
+        let whole = unsafe { read_wc_at(dst, src, len, streaming) };
+        if whole {
+            crate::um::residency::card_read(src as usize, len);
+        }
+        return whole;
     }
     let mut done = 0;
     while done < len {
@@ -201,15 +209,103 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
                 return false;
             }
         };
-        if !unsafe { read_wc_at(dst.add(done), from as *const u8, n) } {
+        if !unsafe { read_wc_at(dst.add(done), from as *const u8, n, streaming) } {
             return false;
         }
         done += n;
     }
+    crate::um::residency::card_read(src as usize, len);
     true
 }
 
-unsafe fn read_wc_at(dst: *mut u8, src: *const u8, len: usize) -> bool {
+#[derive(Clone, Copy)]
+enum CardRead {
+    Rep,
+    Stream,
+    Auto,
+}
+
+fn card_read_mode() -> CardRead {
+    static MODE: OnceLock<CardRead> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_READ").as_deref() {
+        Ok("rep") => CardRead::Rep,
+        Ok("auto") => CardRead::Auto,
+        _ => CardRead::Stream,
+    })
+}
+
+pub(crate) fn card_read_auto() -> bool {
+    matches!(card_read_mode(), CardRead::Auto)
+}
+
+pub(crate) fn streaming_card_read() -> bool {
+    match card_read_mode() {
+        CardRead::Rep => false,
+        CardRead::Stream => true,
+        CardRead::Auto => STREAMING.load(Ordering::Relaxed),
+    }
+}
+
+static STREAMING: AtomicBool = AtomicBool::new(true);
+
+/// Measures both copies on the same private BAR mapping, four readers at a time.
+///
+/// # Safety
+/// The mapping must be aligned to 64 bytes and readable for `len` bytes.
+pub(crate) unsafe fn calibrate(window: *const u8, len: usize) -> Option<[f64; 2]> {
+    const THREADS: usize = 4;
+    let part = (len / THREADS) & !63;
+    if part == 0 {
+        return None;
+    }
+    let from = window as usize;
+    let mut buffers = [(); THREADS].map(|()| vec![1u8; part]);
+    let mut best = [0.0f64; 2];
+    for round in 0..3 {
+        for streaming in [round % 2 != 0, round % 2 == 0] {
+            let started = crate::clock::Instant::now();
+            let copied = std::thread::scope(|scope| {
+                let readers: Vec<_> = buffers
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(k, to)| {
+                        scope.spawn(move || {
+                            // SAFETY: a disjoint slice of the caller's mapping and this reader's buffer.
+                            unsafe {
+                                read_wc_at(
+                                    to.as_mut_ptr(),
+                                    (from + k * part) as *const u8,
+                                    part,
+                                    streaming,
+                                )
+                            }
+                        })
+                    })
+                    .collect();
+                readers
+                    .into_iter()
+                    .all(|reader| reader.join().unwrap_or(false))
+            });
+            if !copied {
+                return None;
+            }
+            let mb_s = (part * THREADS) as f64 / started.elapsed().as_secs_f64() / 1e6;
+            let speed = &mut best[usize::from(streaming)];
+            *speed = speed.max(mb_s);
+        }
+    }
+    if card_read_auto() {
+        let streaming = best[1] > best[0] * 1.15;
+        STREAMING.store(streaming, Ordering::Relaxed);
+        tracing::info!(streaming, "automatic CPU read method for card memory");
+    }
+    Some(best)
+}
+
+unsafe fn read_wc_at(dst: *mut u8, src: *const u8, len: usize, streaming: bool) -> bool {
+    if !streaming {
+        return unsafe { victory_safe_copy(dst, src, len) != 0 };
+    }
     let head = ((src as usize).wrapping_neg() & 63).min(len);
     let lines = (len - head) / 64;
     let tail = head + lines * 64;
@@ -300,6 +396,29 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn both_card_read_methods_copy_unaligned_ranges() {
+        #[repr(align(64))]
+        struct Source([u8; 4_160]);
+        let from = Source(std::array::from_fn(|i| (i ^ (i >> 7)) as u8));
+        for streaming in [false, true] {
+            for (offset, len) in [(0, 0), (0, 64), (3, 60), (3, 61), (3, 65), (19, 4_097)] {
+                let mut to = vec![0xEE; len + 2];
+                // SAFETY: the pointers refer to valid, separate allocations.
+                unsafe {
+                    assert!(read_wc_at(
+                        to.as_mut_ptr().add(1),
+                        from.0.as_ptr().add(offset),
+                        len,
+                        streaming
+                    ));
+                }
+                assert_eq!(&to[1..len + 1], &from.0[offset..offset + len]);
+                assert_eq!([to[0], to[len + 1]], [0xEE; 2]);
             }
         }
     }

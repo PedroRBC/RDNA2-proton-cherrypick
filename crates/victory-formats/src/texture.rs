@@ -710,6 +710,20 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// Checks the same input and output bounds as [`Layout::detile`] without copying.
+    pub fn validate_detile(
+        &self,
+        tiled_len: usize,
+        mip: u32,
+        slice: u32,
+        linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        self.walk_bounds::<true>(tiled_len, linear_len, mip, slice, row_pitch, depth_pitch)?;
+        Ok(())
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -723,17 +737,16 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
-    /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
-    fn walk<const DETILE: bool>(
+    fn walk_bounds<const DETILE: bool>(
         &self,
-        src: &[u8],
-        dst: &mut [u8],
+        tiled_len: usize,
+        linear_len: usize,
         mip: u32,
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<(&Mip, u32, usize), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -766,11 +779,6 @@ impl Layout {
             .checked_mul(depth_pitch)
             .and_then(|offset| offset.checked_add(slice_bytes))
             .ok_or(Error::TooSmall)?;
-        let (tiled_len, linear_len) = if DETILE {
-            (src.len(), dst.len())
-        } else {
-            (dst.len(), src.len())
-        };
         let tiled_need = if DETILE {
             self.bytes_from(mip)
         } else {
@@ -779,6 +787,28 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        Ok((m, first, bytes))
+    }
+
+    /// Copies contiguous runs in one direction between the two layouts.
+    #[allow(clippy::too_many_arguments)]
+    fn walk<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let (tiled_len, linear_len) = if DETILE {
+            (src.len(), dst.len())
+        } else {
+            (dst.len(), src.len())
+        };
+        let (m, first, bytes) =
+            self.walk_bounds::<DETILE>(tiled_len, linear_len, mip, slice, row_pitch, depth_pitch)?;
+        let n = self.desc.element_bytes as usize;
         // The row and slice add whole blocks to every column and XOR the same
         // bits into each block offset, so the same runs repeat on every row,
         // including mip tails: no run reaches the lowest bit a row may flip,
@@ -806,7 +836,7 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
-        for z in 0..depth {
+        for z in 0..m.depth {
             let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..m.height {

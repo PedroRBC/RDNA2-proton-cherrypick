@@ -15,6 +15,12 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+#[cfg(windows)]
+pub(crate) fn vesper_perf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on("VICTORY_VESPER_PERF"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

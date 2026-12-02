@@ -216,7 +216,7 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
         key = blake3::derive_key(victory_shader::emit::ray_probe::REVISION, build);
     }
     if victory_shader::emit::loop_probe::tags() {
-        key = blake3::derive_key("victory fault tags 2", build);
+        key = blake3::derive_key("victory fault tags 3", build);
     }
     if victory_shader::emit::loop_probe::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::loop_probe::revision(), build);

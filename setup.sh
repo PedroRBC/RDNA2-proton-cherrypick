@@ -12,6 +12,7 @@ DXC=(https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2
 DXVK=(https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608)
 D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e0e3eb455f4d00f3b5946/dll/d3dcompiler_47.dll 4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3)
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
+FSR4_FG=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6)
 
 logged() {
   local log=$deps/$1.log
@@ -35,7 +36,11 @@ fetch() {
 # Stops before a reset of deps/<name> would drop edits its patch does not hold.
 keep_edits() {
   local name=$1 dir=$deps/$1
-  if [ -f "$dir/.git/um-patch" ] && [ "$(patched "$dir" | sha256sum)" != "$(sha256sum < "$dir/.git/um-patch")" ]; then
+  local record=$dir/.git/um-patch saved
+  [ -f "$record" ] || return 0
+  saved=$(sha256sum < "$record")
+  if [ "$(patched "$dir" | sha256sum)" != "$saved" ] &&
+     [ "$(patched "$dir" legacy | sha256sum)" != "$saved" ]; then
     echo "deps/$name has changes the patch does not: keep them with tools/patch.sh $name"
     exit 1
   fi
@@ -74,16 +79,32 @@ source_of() {
 }
 
 step_tools() {
-  local missing=()
-  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
+  local missing=() t step
+  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
     command -v "$t" >/dev/null || missing+=("$t")
   done
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
   if (( ${#missing[@]} )); then echo "install first: ${missing[*]}"; exit 1; fi
-  if ! "$deps/venv/bin/python3" -c "import mesonbuild, mako, yaml, packaging" 2>/dev/null; then
-    python3 -m venv "$deps/venv"
+  for step in "$@"; do
+    [ "$step" = mesa ] || continue
+    local pc=() dependency
+    for dependency in 'libdrm >= 2.4.133' 'libdrm_amdgpu >= 2.4.133' xcb xcb-randr x11-xcb \
+      'xcb-dri3 >= 1.13' 'xcb-present >= 1.13' xcb-shm xcb-sync 'xshmfence >= 1.1' xcb-xfixes \
+      'xrandr >= 1.3' 'wayland-client >= 1.18' 'wayland-server >= 1.18' 'wayland-protocols >= 1.49'; do
+      pkg-config --exists "$dependency" || pc+=("$dependency")
+    done
+    if (( ${#pc[@]} )); then
+      printf 'Missing Mesa build dependencies: %s\n' "${pc[*]}" >&2
+      echo 'On Arch/CachyOS, install libdrm, libxcb, libx11, libxrandr, libxshmfence, wayland and wayland-protocols.' >&2
+      exit 1
+    fi
+    break
+  done
+  if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1 ||
+     ! "$deps/venv/bin/python3" -c "import mesonbuild, mako, yaml, packaging" 2>/dev/null; then
+    python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
 }
@@ -201,17 +222,26 @@ step_victory() {
 }
 
 step_fsr4() {
-  local bridge=${PROTON:+$PROTON/files/lib/wine/x86_64-windows/amdxc64.dll}
-  local proton
-  for proton in "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
-    if [ -n "$bridge" ]; then break; fi
-    if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
-  done
-  if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
   fetch "${FSR4[@]}" "$deps/fsr4/amd_fidelityfx_upscaler_dx12.dll"
+  fetch "${FSR4_FG[@]}" "$deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll"
   # amdxcffx64.dll only from AMD: AMDXCFFX64=/path/to/amdxcffx64.dll, or the
   # Adrenalin driver installer (.exe) it ships in. Its AMD signature is checked.
+  # Only the FP8 network (RDNA 4) needs it; the INT8 ones (run.sh FSR4=navi2|int8|lite)
+  # are in the upscaler itself.
   local src=${AMDXCFFX64:-} dll=$deps/fsr4/system32/amdxcffx64.dll
+  if [ -z "$src" ] && [ ! -f "$dll" ]; then
+    echo "fsr4: upscaler ready for FSR4=navi2|int8|lite; for FP8 (RDNA 4): AMDXCFFX64=/path/to/amdxcffx64.dll-or-adrenalin.exe ./setup.sh fsr4"
+    return
+  fi
+  local bridge= proton
+  for proton in "${PROTON_DIR:-}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
+    [ -n "$proton" ] || continue
+    if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then
+      bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll
+      break
+    fi
+  done
+  if [ ! -f "$bridge" ]; then echo "amdxc64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
   if [ -n "$src" ]; then
     if [ ! -f "$src" ]; then echo "AMDXCFFX64=$src: no such file"; exit 1; fi
     for t in osslsigncode 7z; do command -v "$t" >/dev/null || { echo "install first: $t"; exit 1; }; done
@@ -232,9 +262,6 @@ step_fsr4() {
     install -m 644 "$src" "$dll"
     rm -rf "$deps/fsr4/driver"
     echo "amdxcffx64.dll: AMD signature ok, sha256 $(sha256sum < "$dll" | cut -d' ' -f1)"
-  elif [ ! -f "$dll" ]; then
-    echo "amdxcffx64.dll comes from AMD's driver: AMDXCFFX64=/path/to/amdxcffx64.dll-or-adrenalin.exe ./setup.sh fsr4"
-    exit 1
   fi
   install -m 644 "$bridge" "$deps/fsr4/system32/amdxc64.dll"
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
@@ -242,8 +269,8 @@ step_fsr4() {
 
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
-step_tools
 if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
+step_tools "$@"
 for step in "$@"; do
   case "$step" in
     sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;

@@ -133,7 +133,8 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed on (`warm-bad.txt`
 /// beside the pipeline library, one key to a line, then anything; `#` begins a
-/// comment), loaded on first use.
+/// comment; a line whose end was not the compiler's is passed over, see
+/// [`super::known::bad_line_key`]), loaded on first use.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
 fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
@@ -144,8 +145,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
             .unwrap_or_default();
         listed
             .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
+            .filter_map(super::known::bad_line_key)
             .map(str::to_owned)
             .collect()
     });
@@ -563,7 +563,8 @@ fn wait(p: &Pending, frame: u64) {
             since: started,
         });
         waited.count(started);
-        if waited.frame != frame {
+        // A caller that observed an older frame uses the current frame's remaining budget.
+        if frame > waited.frame {
             waited.frame = frame;
             waited.spent = Duration::ZERO;
         }

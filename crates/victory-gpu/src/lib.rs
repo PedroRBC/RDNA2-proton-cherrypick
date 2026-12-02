@@ -22,6 +22,8 @@ mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
+mod card_pool;
+#[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -65,6 +67,8 @@ mod memory;
 pub mod object;
 #[cfg(windows)]
 pub mod pipeline;
+#[cfg(windows)]
+mod pillarbox;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -887,7 +887,7 @@ fn pad_connected() -> bool {
         let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
         // SAFETY: room for the state.
         unsafe { XInputGetState(slot, &mut state) == 0 }
-    })
+    }) || super::any_hid_pad_connected()
 }
 
 // ---- drawing ----

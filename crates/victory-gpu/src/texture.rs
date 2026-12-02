@@ -20,7 +20,7 @@ pub(crate) mod ahead;
 pub(crate) mod ledger;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -353,6 +353,411 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     true
 }
 
+/// A level and layer of a title texture the host copied into and the same
+/// level and layer of the texture of a view placed over it, each with its
+/// rows in the buffer [`twin_copy`] copies through: (written subresource,
+/// its rows, view subresource, its rows).
+type TwinPart = (
+    u32,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    u32,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+);
+
+/// The buffer [`twin_copy`] copies through, with the two host copies it was
+/// made for (their addresses) and every level and layer of the view's.
+struct Twin {
+    from: u64,
+    to: u64,
+    buffer: ID3D12Resource,
+    parts: Vec<TwinPart>,
+}
+
+// SAFETY: a device-local buffer only lists record copies with.
+unsafe impl Send for Twin {}
+// SAFETY: as above.
+unsafe impl Sync for Twin {}
+
+/// The copy buffers of [`twin_copy`], by the placed view's texture.
+static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
+
+type TextureCopy = Arc<crate::resource::HostTexture>;
+type SubmittedOrigin = (usize, [u32; 14], Weak<crate::resource::HostTexture>);
+static COPY_ORIGINS: Mutex<Option<HashMap<u64, SubmittedOrigin>>> = Mutex::new(None);
+
+/// A copy recorded in one list. Only the submitter publishes it outside that list.
+pub(crate) struct CopyOrigin {
+    resource: crate::resource::Placed,
+    address: u64,
+    desc: [u32; 14],
+    pub(crate) copy: TextureCopy,
+}
+
+impl CopyOrigin {
+    fn new(resource: This, copy: &TextureCopy) -> Option<Self> {
+        let (address, desc) = crate::resource::texture_memory(resource)?;
+        (!address.is_null()).then(|| Self {
+            resource: crate::resource::Placed::retain(resource),
+            address: address as u64,
+            desc: desc.words(),
+            copy: copy.clone(),
+        })
+    }
+
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+
+    pub(crate) fn levels(&self, desc: &[u32; 14]) -> Option<u32> {
+        crate::resource::twin_levels(desc, &self.desc)
+    }
+
+    pub(crate) fn publish(&self) {
+        COPY_ORIGINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                self.address,
+                (self.resource.this() as usize, self.desc, Arc::downgrade(&self.copy)),
+            );
+    }
+}
+
+fn copy_origin(address: u64, desc: &[u32; 14]) -> Option<(TextureCopy, u32)> {
+    let map = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, source_desc, source) = map.as_ref()?.get(&address)?;
+    Some((
+        source.upgrade()?,
+        crate::resource::twin_levels(desc, source_desc)?,
+    ))
+}
+
+pub(crate) fn has_copy_origin(address: u64, desc: &[u32; 14]) -> bool {
+    crate::resource::placed_copied() && copy_origin(address, desc).is_some()
+}
+
+/// A sampled placed view. The original host copy is looked up again at
+/// submission, where the preceding lists' writes are known.
+pub(crate) struct LateView {
+    view: crate::resource::Placed,
+    to: TextureCopy,
+    address: u64,
+    desc: [u32; 14],
+}
+
+impl LateView {
+    fn new(resource: This) -> Option<Self> {
+        let view = crate::resource::Placed::for_upload(resource)?;
+        let (at, desc) = crate::resource::texture_memory(resource)?;
+        Some(Self {
+            view,
+            to: crate::resource::host_copy(resource)?,
+            address: at as u64,
+            desc: desc.words(),
+        })
+    }
+
+    pub(crate) fn key(&self) -> u64 {
+        self.to.serial
+    }
+
+    fn copy(&self, from: TextureCopy, levels: u32, written: u64, already: u64) -> Option<LateCopy> {
+        if written == 0 || from.serial == self.to.serial {
+            return None;
+        }
+        let twin = twin_buffer(self.view.this() as usize, &from, &self.to, levels)?;
+        let parts: Vec<_> = twin
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let bit = |sub| 1u64.checked_shl(sub).unwrap_or(0);
+                (written & bit(part.0) != 0 && already & bit(part.2) == 0).then_some(i)
+            })
+            .collect();
+        (!parts.is_empty()).then(|| LateCopy {
+            from,
+            to: self.to.clone(),
+            twin,
+            parts,
+        })
+    }
+
+    pub(crate) fn submitted_copy(&self) -> Option<LateCopy> {
+        let (from, levels) = copy_origin(self.address, &self.desc)?;
+        let written = from.gpu_written.submitted_of(0, 64);
+        self.copy(from, levels, written, self.to.gpu_written.submitted_of(0, 64))
+    }
+
+    fn record_same_list(&self, list: &HostList) {
+        let Some((from, levels, written)) = list.recorded_copy_origin(self.address, &self.desc)
+        else {
+            return;
+        };
+        let already = list.recorded_texture_writes(&self.to);
+        let Some(copy) = self.copy(from, levels, written, already) else {
+            return;
+        };
+        list.settle(&copy.from, 0x800);
+        list.settle(&copy.to, 0x400);
+        copy.record(&list.list);
+        for &i in &copy.parts {
+            note_view_write(list, &self.view, &self.to, copy.twin.parts[i].2);
+        }
+        list.keep(&copy.twin.buffer);
+    }
+
+    pub(crate) fn mark_written(&self, copy: &LateCopy) {
+        for &i in &copy.parts {
+            let sub = copy.twin.parts[i].2;
+            copy.to
+                .gpu_written
+                .submit(copy.to.gpu_written.record(Some(sub)));
+        }
+        host_written_view(&self.view, &copy.to);
+    }
+}
+
+pub(crate) struct LateCopy {
+    pub(crate) from: TextureCopy,
+    pub(crate) to: TextureCopy,
+    twin: Arc<Twin>,
+    parts: Vec<usize>,
+}
+
+impl LateCopy {
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let parts: Vec<_> = self.parts.iter().map(|&i| &self.twin.parts[i]).collect();
+        record_twin_parts(list, &self.twin, &self.from.texture, &self.to.texture, &parts);
+    }
+}
+
+/// `list` has just copied into subresource `source_sub` (`None`: every one)
+/// of title texture `source`: the same goes into `placed`, the texture of a
+/// view of `levels` levels the title placed over it, laid out alike
+/// (`crate::resource::placed_twins`, `VICTORY_PLACED_COPIED`), through a
+/// buffer, since the two may be of two block formats. Only the affected
+/// levels count as written by the host. False if nothing was recorded.
+pub(crate) fn twin_copy(
+    list: &HostList,
+    placed: &crate::resource::Placed,
+    levels: u32,
+    from: &TextureCopy,
+    source_sub: Option<u32>,
+) -> bool {
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let Some(to) = crate::resource::whole_copy(placed.this()) else {
+        return false;
+    };
+    if to.serial == from.serial {
+        return false;
+    }
+    let Some(twin) = twin_buffer(placed.this() as usize, from, &to, levels) else {
+        return false;
+    };
+    let parts: Vec<_> = twin
+        .parts
+        .iter()
+        .filter(|part| source_sub.is_none_or(|sub| part.0 == sub))
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    upload_title_from(list, placed.this(), 0);
+    list.settle(from, COPY_SOURCE);
+    list.settle(&to, COPY_DEST);
+    record_twin_parts(&list.list, &twin, &from.texture, &to.texture, &parts);
+    for part in parts {
+        note_view_write(list, placed, &to, part.2);
+    }
+    list.keep(&twin.buffer);
+    true
+}
+
+fn note_view_write(list: &HostList, view: &crate::resource::Placed, to: &TextureCopy, sub: u32) {
+    let written = to.gpu_written.record(Some(sub));
+    if written != 0 {
+        list.copied_into(to.clone(), written);
+        list.wrote_placed_view(view.clone(), to.clone());
+    }
+}
+
+fn twin_buffer(
+    view: usize,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
+    levels: u32,
+) -> Option<Arc<Twin>> {
+    let mut map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(twin) = map.get(&view)
+        && twin.from == from.serial
+        && twin.to == to.serial
+    {
+        return Some(twin.clone());
+    }
+    let twin = Arc::new(twin_parts(host()?, from, to, levels)?);
+    map.insert(view, twin.clone());
+    Some(twin)
+}
+
+fn record_twin_parts(
+    list: &ID3D12GraphicsCommandList,
+    twin: &Twin,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    parts: &[&TwinPart],
+) {
+    let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&twin.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *row,
+        },
+    };
+    let (common, read, written) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    // SAFETY: an open list and live resources in the states set above; the
+    // buffer holds every part's rows and rests in the common state between
+    // copies, as in `alias`.
+    unsafe {
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
+        for &&(from_sub, ref of_written, _, _) in parts {
+            list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
+        }
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
+        for &&(_, _, to_sub, ref of_read) in parts {
+            list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
+        }
+        list.ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
+    }
+}
+
+/// The parts and the buffer of [`twin_copy`] for host copies `from` (of
+/// title texture `source`) and `to` (of `placed`, a view of `levels`
+/// levels): the same dimension and layers, `to` whole and of no more levels
+/// than `from`, and each pair of parts laid out alike. `None` if not.
+fn twin_parts(
+    host: &crate::host::Host,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
+    levels: u32,
+) -> Option<Twin> {
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
+    // (A volume's slices are one part.)
+    let layers = |d: &D3D12_RESOURCE_DESC| {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(d.DepthOrArraySize)
+        }
+    };
+    let (from_levels, to_levels) = (u32::from(of_from.MipLevels), u32::from(of_to.MipLevels));
+    let first = from.base.max(to.base);
+    let last = (from.base + from_levels)
+        .min(to.base + to_levels)
+        .min(levels);
+    let parts = last.saturating_sub(first) * layers(&of_to);
+    if of_from.Dimension != of_to.Dimension
+        || layers(&of_from) != layers(&of_to)
+        || of_from.SampleDesc.Count != 1
+        || of_to.SampleDesc.Count != 1
+        || parts == 0
+        || parts > ALIAS_PARTS
+    {
+        return None;
+    }
+    // Each pair laid out apart, at the placement alignment, so the two
+    // chains need not line up as wholes.
+    let mut pairs = Vec::with_capacity(parts as usize);
+    let mut offset = 0u64;
+    for layer in 0..layers(&of_to) {
+        for level in first..last {
+            let from_sub = layer * from_levels + level - from.base;
+            let to_sub = layer * to_levels + level - to.base;
+            let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut bytes = [0u64; 2];
+            // SAFETY: plain queries; the out pointers are ours and hold one
+            // layout each.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of_from,
+                    from_sub,
+                    1,
+                    0,
+                    Some(&mut rows[0]),
+                    None,
+                    None,
+                    Some(&mut bytes[0]),
+                );
+                host.device.GetCopyableFootprints(
+                    &of_to,
+                    to_sub,
+                    1,
+                    0,
+                    Some(&mut rows[1]),
+                    None,
+                    None,
+                    Some(&mut bytes[1]),
+                );
+            }
+            let (fa, fb) = (rows[0].Footprint, rows[1].Footprint);
+            if bytes[0] == 0
+                || bytes[0] != bytes[1]
+                || (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                    != (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+            {
+                return None;
+            }
+            rows[0].Offset = offset;
+            rows[1].Offset = offset;
+            pairs.push((from_sub, rows[0], to_sub, rows[1]));
+            offset = offset
+                .checked_add(bytes[0])?
+                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        }
+    }
+    let buffer = host.uav_buffer(offset)?;
+    crate::host::name(&buffer, || {
+        format!(
+            "twin copy {}x{} f{} to f{}",
+            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+        )
+    });
+    tracing::info!(
+        view = to.serial,
+        texture = from.serial,
+        width = of_from.Width,
+        height = of_from.Height,
+        parts,
+        written_levels = from_levels,
+        written_as = of_from.Format.0,
+        read_as = of_to.Format.0,
+        "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
+    );
+    Some(Twin {
+        from: from.serial,
+        to: to.serial,
+        buffer,
+        parts: pairs,
+    })
+}
+
 fn restore(list: &HostList, source: This, before: Option<u32>) {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     if let Some(before) = before
@@ -675,6 +1080,23 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// A placed view received a copy, without becoming the origin for other views.
+pub(crate) fn host_written_view(view: &crate::resource::Placed, copy: &TextureCopy) {
+    // A truncated view can grow and be seeded again from the original copy.
+    if copy.base == 0 {
+        HOST_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(view.this() as usize);
+    }
+    if copy.grown.swap(false, std::sync::atomic::Ordering::Relaxed)
+        && let Some((at, _)) = crate::resource::texture_memory(view.this())
+    {
+        crate::descriptor::host::levels_changed_after(at as u64);
+    }
+}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
@@ -701,10 +1123,17 @@ pub(crate) fn forget(resource: usize) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, d| d.5 != resource);
+        if let Some(map) = COPY_ORIGINS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.retain(|_, origin| origin.0 != resource);
+        }
     }
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+    }
+    drop(through);
+    if let Some(twins) = TWINS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        twins.remove(&resource);
     }
 }
 
@@ -791,6 +1220,17 @@ pub(crate) struct Digest(pub(crate) u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    if crate::resource::placed_copied()
+        && keep_gpu_written()
+        && let Some(view) = LateView::new(resource)
+    {
+        view.record_same_list(list);
+        list.sync_placed_view(view);
+    }
+    upload_title_from(list, resource, first);
+}
+
+fn upload_title_from(list: &HostList, resource: This, first: u32) {
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -808,17 +1248,26 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    let key = 1 << 63 | (resource as usize) << 4 | first as usize & 15;
+    if !list.first_use(key) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    let first_upload = list.first_use(resource as usize);
+    if !first_upload && staged_from(resource) <= first {
         return;
     }
-    let Some(copy) = crate::resource::host_copy(resource) else {
-        return;
-    };
-    ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let result = crate::resource::host_copy(resource).and_then(|copy| {
+        ahead::listed(&copy);
+        Some((staging(resource, &copy, first)?, copy))
+    });
+    let Some((staging, copy)) = result else {
+        if ahead::safe() {
+            list.forget_use(key);
+            if first_upload {
+                list.forget_use(resource as usize);
+            }
+            crate::residency::note_staging_deferred();
+        }
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -871,16 +1320,22 @@ pub(crate) fn keep_gpu_written() -> bool {
 /// once, for the uploads asked for from here on ([`upload_from`]), and once
 /// more when the list is submitted, for the uploads of the lists submitted
 /// after it ([`PreludeUpload::finish_refresh`]).
-pub(crate) fn note_gpu_written(list: &HostList, resource: This, sub: Option<u32>) {
-    if !keep_gpu_written() {
-        return;
+pub(crate) fn note_gpu_written(list: &HostList, resource: This, copy: &TextureCopy, sub: Option<u32>) {
+    if keep_gpu_written() {
+        let written = copy.gpu_written.record(sub);
+        if written != 0 {
+            list.copied_into(copy.clone(), written);
+            if crate::resource::placed_copied()
+                && let Some(origin) = CopyOrigin::new(resource, copy)
+            {
+                list.note_copy_origin(origin);
+            }
+        }
     }
-    let Some(copy) = crate::resource::made_copy(resource) else {
-        return;
-    };
-    let written = copy.gpu_written.record(sub);
-    if written != 0 {
-        list.copied_into(copy, written);
+    if copy.grown.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((at, _)) = crate::resource::texture_memory(resource)
+    {
+        list.note_grown_copy(copy.clone(), at as u64);
     }
 }
 
@@ -892,8 +1347,8 @@ pub(crate) fn note_gpu_written(list: &HostList, resource: This, sub: Option<u32>
 /// Lists are recorded on many threads and submitted in the title's order,
 /// so there are two times to know it at. When a list asks for an upload
 /// ([`upload_from`]) the copies recorded so far are known, whichever list
-/// they are in: a texture they write whole needs no upload any more. When a
-/// list is submitted the copies of the lists submitted before it are known,
+/// they are in. An upload remains eligible until the relevant writes have
+/// been submitted. At submission the preceding lists' copies are known,
 /// and those are the ones that run before its upload would: the upload
 /// leaves their levels out ([`PreludeUpload::finish_refresh`]), though it
 /// was asked for before they were recorded.
@@ -1004,9 +1459,8 @@ fn low_bits(count: usize) -> u64 {
     }
 }
 
-/// Whether an upload of the levels from `first` on of `resource`, a texture
-/// the host copied into, still has a level to bring: one that no recorded
-/// copy or resolve writes. Not where nothing is told apart ([`GpuWritten`]:
+/// Whether an upload of `resource` from `first` still has a level that
+/// no submitted copy or resolve wrote. Not where nothing is told apart ([`GpuWritten`]:
 /// more than 64 subresources, or written by host work of another kind,
 /// `crate::external::output_written`), and not of a host copy made in place
 /// of the one copied into: those are left alone whole, as before.
@@ -1016,7 +1470,12 @@ fn title_levels_left(resource: This, first: u32) -> bool {
         let written = &copy.gpu_written;
         // (The upload begins at the host copy's first level at least.)
         let first = first.saturating_sub(copy.base).min(written.levels - 1);
-        written.recorded.load(Relaxed) != 0 && written.whole_from.load(Relaxed) > first
+        let count = (written.levels - first) as usize;
+        written.recorded.load(Relaxed) != 0
+            && (written.whole_from.load(Relaxed) > first
+                || (0..written.layers).any(|layer| {
+                    written.submitted_of(layer * written.levels + first, count) != low_bits(count)
+                }))
     })
 }
 
@@ -1417,6 +1876,28 @@ impl Staging {
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
+    /// An ahead upload may publish the texture only after a complete read and detile.
+    fn refresh_ahead(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let started = crate::clock::Instant::now();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let from = crate::um::lazy::linear(self.memory as usize, self.read)
+            .map_or(self.memory, |at| at as *const u8);
+        let ok = with_read(self.read, |read| {
+            crate::host::read_into(from, read)
+                && self.detile(read, true, || {
+                    let hash = digest(read);
+                    last.hash = Some(hash);
+                    last.print = print_of(read, Some(hash)).0;
+                })
+        });
+        crate::host::PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        if ok {
+            crate::host::PREPARING[3].fetch_add(self.read as u64, Relaxed);
+        }
+        ok
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = crate::clock::Instant::now();
@@ -1444,6 +1925,7 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
+        let safe = ahead::safe();
         let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1462,12 +1944,11 @@ impl Staging {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
-            last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile(read, safe, || last.asked = now);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1485,6 +1966,7 @@ impl Staging {
         // way.
         #[cfg(feature = "diagnostics")]
         let mut blind = false;
+        let mut asked = None;
         if !alone
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
@@ -1500,12 +1982,17 @@ impl Staging {
                 *last = Last::default();
             }
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
-            last.asked = now;
+            if safe {
+                asked = Some(now);
+            } else {
+                last.asked = now;
+            }
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(AUDIT_FRAMES);
             if unwritten && !turn {
+                last.asked = now;
                 return 0;
             }
             #[cfg(feature = "diagnostics")]
@@ -1535,7 +2022,9 @@ impl Staging {
             if last.partial.is_some_and(|at| frame < at + 30) {
                 return 0;
             }
-            last.partial = Some(frame);
+            if !safe {
+                last.partial = Some(frame);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1545,12 +2034,16 @@ impl Staging {
                 // texels already staged (Vertex 26aeded1): it used to replace
                 // it, so the next read that found them detiled them again.
                 if last.hash == Some(hash) || read.iter().all(|&b| b == 0) {
+                    last.partial = Some(frame);
+                    last.asked = asked.unwrap_or(last.asked);
                     return false;
                 }
-                last.hash = Some(hash);
-                last.print = print_of(read, Some(hash)).0;
-                self.detile(read);
-                true
+                self.detile(read, safe, || {
+                    last.partial = Some(frame);
+                    last.asked = asked.unwrap_or(last.asked);
+                    last.hash = Some(hash);
+                    last.print = print_of(read, Some(hash)).0;
+                })
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -1569,14 +2062,18 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    last.asked = asked.unwrap_or(last.asked);
                     return size;
                 }
-                last.hash = Some(hash);
-                last.print = print_of(tiled, Some(hash)).0;
-                found_blind();
-                self.detile(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                if self.detile(tiled, safe, || {
+                    last.asked = asked.unwrap_or(last.asked);
+                    last.hash = Some(hash);
+                    last.print = print_of(tiled, Some(hash)).0;
+                    found_blind();
+                }) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                }
                 size
             });
         }
@@ -1592,22 +2089,31 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            last.asked = asked.unwrap_or(last.asked);
             return size;
         }
-        last.hash = Some(hash);
-        last.print = print_of(tiled, Some(hash)).0;
-        found_blind();
-        self.detile(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+        if self.detile(tiled, safe, || {
+            last.asked = asked.unwrap_or(last.asked);
+            last.hash = Some(hash);
+            last.print = print_of(tiled, Some(hash)).0;
+            found_blind();
+        }) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+        }
         size
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
-        self.dirty_levels
-            .store(u32::MAX, std::sync::atomic::Ordering::Release);
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+    fn detile(&self, tiled: &[u8], safe: bool, publish: impl FnOnce()) -> bool {
+        if safe && !self.valid_detile(tiled.len()) {
+            return false;
+        }
+        let mut publish = Some(publish);
+        if !safe {
+            publish.take().unwrap()();
+            self.mark_dirty();
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1618,9 +2124,64 @@ impl Staging {
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             if !self.detile_part(tiled, i, footprint, rows) {
-                return;
+                return !safe;
             }
         }
+        if let Some(publish) = publish {
+            publish();
+            self.mark_dirty();
+        }
+        true
+    }
+
+    fn mark_dirty(&self) {
+        use std::sync::atomic::Ordering::Release;
+        self.dirty_levels.store(u32::MAX, Release);
+        self.dirty.store(true, Release);
+    }
+
+    fn valid_detile(&self, tiled_len: usize) -> bool {
+        if self.footprints.is_empty() || self.footprints.len() != self.rows.len() {
+            return false;
+        }
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let end = self
+                .footprints
+                .get(i + 1)
+                .map_or(self.bytes, |next| next.Offset);
+            let valid_shape = self
+                .layout
+                .mips
+                .get(mip as usize)
+                .is_some_and(|level| rows == level.height && f.Depth == level.depth);
+            let valid = valid_shape
+                && pitch.checked_mul(rows as usize).is_some_and(|depth_pitch| {
+                    let Some(full) = depth_pitch.checked_mul(f.Depth as usize) else {
+                        return false;
+                    };
+                    let Some(available) = self.bytes.min(end).checked_sub(footprint.Offset) else {
+                        return false;
+                    };
+                    self.layout
+                        .validate_detile(
+                            tiled_len,
+                            mip,
+                            slice,
+                            full.min(available as usize),
+                            pitch,
+                            depth_pitch,
+                        )
+                        .is_ok()
+                });
+            if !valid {
+                tracing::warn!(mip, slice, "invalid staging footprint for texture detile");
+                return false;
+            }
+        }
+        true
     }
 
     fn detile_part(
@@ -2103,6 +2664,9 @@ fn staging(
             Some(&mut total),
         );
     }
+    if ahead::safe() && (total == 0 || total == u64::MAX) {
+        return None;
+    }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -2149,6 +2713,9 @@ fn staging(
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
     });
+    if ahead::safe() && !s.valid_detile(s.read) {
+        return None;
+    }
     map.insert(resource as usize, s.clone());
     Some(s)
 }

@@ -70,10 +70,45 @@ pub(crate) fn asked_output() -> Option<(u32, u32)> {
     size
 }
 
-pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
+pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
+}
+
+/// Applies the scene output and the corresponding interface-plane patches before mapping.
+#[cfg(any(windows, test))]
+pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+
+    ensure!(MODES.contains(&(w, h)), "unsupported title output size {w}x{h}");
+    let mut patches = vec![(&OUTPUT, output_code(w, h))];
+    let custom = requested_ui_plane((w, h));
+    let split = custom.is_none() && legacy_ui_plane((w, h));
+    if let Some(code) = split.then(|| ui_plane::output_code(w, h)).flatten() {
+        patches[0].1 = code;
+        patches.push((&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec()));
+    } else if custom.is_none()
+        && viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref())
+    {
+        patches.push((&viewbox::SITE, viewbox::FITTED.to_vec()));
+    }
+    if (w, h) != (3840, 2160) {
+        patches.push((&POOL_CHECK, pool_check_code()));
+    }
+    let mut writes = Vec::with_capacity(patches.len());
+    for (site, code) in patches {
+        let start = image.info.rva_to_file_offset(site.at as u32)
+            .with_context(|| format!("missing patch site for {}", site.what))? as usize;
+        let bytes = image.bytes.get(start..start + site.bytes.len())
+            .with_context(|| format!("incomplete patch site for {}", site.what))?;
+        ensure!(bytes == site.bytes && code.len() <= bytes.len(), "unexpected bytes for {}", site.what);
+        writes.push((start, code));
+    }
+    for (start, code) in writes {
+        image.bytes[start..start + code.len()].copy_from_slice(&code);
+    }
+    Ok(())
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
@@ -98,7 +133,8 @@ pub(crate) fn parse_render_scale(spec: &str) -> Option<f32> {
 }
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// S). Crashed at 0.5 (run res-6) with the title's own FSR 4; see the
+/// module's notes. Any scale with `VICTORY_FIDELITYFX_HOST=1`.
 pub(crate) fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
@@ -122,9 +158,22 @@ fn ffx_render(output: (u32, u32), scale: f32) -> (u32, u32) {
 }
 
 /// Whether FidelityFX at `scale` on `output` (`None`: the title's own) gets
-/// the one pair of sizes the title's FSR 4 takes.
-fn ffx_fits(output: Option<(u32, u32)>, scale: f32) -> bool {
+/// the one pair of sizes the title's FSR 4 takes. With `host` (the PC
+/// upscaler serves the title's, `VICTORY_FIDELITYFX_HOST=1`; the run stops
+/// when it does not load) any of the title's modes at any scale: the PC
+/// build takes any pair and answers the jitter query the title divides by.
+fn ffx_fits(output: Option<(u32, u32)>, scale: f32, host: bool) -> bool {
+    if host {
+        return output.is_some();
+    }
     output == Some(FFX_OUTPUT) && ffx_render(FFX_OUTPUT, scale) == FFX_RENDER
+}
+
+/// `VICTORY_FIDELITYFX_HOST=1`: the PC upscaler serves the title's FidelityFX.
+fn ffx_on_host() -> bool {
+    std::env::var_os("VICTORY_FIDELITYFX_HOST")
+        .or_else(|| std::env::var_os("VICTORY_FSR_HOST"))
+        .is_some_and(|v| v == "1")
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -232,6 +281,139 @@ pub(crate) const PICKER: Site = Site {
         0x28, 0xc3,
     ],
 };
+
+/// The settings' defaults, +0x5b37a20 (only from +0x5b37870, which builds
+/// the live settings before the device is made): `mov rax, 1080 << 32 |
+/// 1920 ; mov [rcx+204h], rax ; ret`.
+///
+/// The title's interface is laid out one to one on a 3840x2160 canvas: drawn
+/// on the screen at 2560x1440 it is half again too large, at 1920x1080 twice
+/// (at 3840x2160 it is right). Its settings have an
+/// interface plane of its own (`video/uiOverlay`, `video/uiResolution` at
+/// +0x1e8/+0x1ec/+0x1f0; the device's copy at +0xa9438ec..+0xa9438f4 by
+/// +0x1e0fb30, the interface size cache +0x92d7924 by +0x1de4030), made
+/// beside the back buffers by +0x5eb2590 and presented as a second plane
+/// (as on Series S, whose back buffer pool is sized for a 4K one). Its
+/// settings file does not set them for the device: they are its defaults'.
+pub(crate) const DEFAULTS: Site = Site {
+    at: 0x5b37a20,
+    what: "the settings' defaults (interface plane)",
+    bytes: &[
+        0x48, 0xb8, 0x80, 0x07, 0x00, 0x00, 0x38, 0x04, 0x00,
+        0x00, // mov rax, 1080 << 32 | 1920
+        0x48, 0x89, 0x81, 0x04, 0x02, 0x00, 0x00, // mov [rcx+204h], rax
+        0xc3, // ret
+    ],
+};
+
+/// +0x247ad45 in +0x247ad10: the back buffers' pool, `mov eax, 82 MB ; mov
+/// ecx, 64 MB` (and `cmovne rcx, rax` on Series S). The interface planes
+/// are made in it too (+0x5eb2590, first).
+pub(crate) const POOL_SIZE: Site = Site {
+    at: 0x247ad4a,
+    what: "the back buffers' pool size",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 4000000h
+};
+
+/// `VICTORY_UI_PLANE=<w>x<h>`: the title draws its interface on a plane of
+/// that size (3840x2160 is what it is laid out for), composed over the scene.
+/// `None` if unset or not one of the title's modes (said why).
+pub fn requested_ui_plane(output: (u32, u32)) -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_UI_PLANE").ok()?;
+    let planes = std::env::var("VICTORY_PLANES").ok();
+    custom_ui_plane(output, &spec, planes.as_deref())
+}
+
+fn custom_ui_plane(output: (u32, u32), spec: &str, planes: Option<&str>) -> Option<(u32, u32)> {
+    if planes == Some("0") {
+        return None;
+    }
+    match spec.trim() {
+        "0" => None,
+        "1" => (output == (2560, 1440)).then_some((3840, 2160)),
+        spec => parse_output(spec),
+    }
+}
+
+fn legacy_ui_plane(output: (u32, u32)) -> bool {
+    ui_plane::requested(
+        output,
+        std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+        std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+        std::env::var_os("VICTORY_PLANES").as_deref(),
+    )
+}
+
+/// A plane of `width` x `height` four-byte texels, in whole 64 KiB pages.
+fn plane_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height) * 4).div_ceil(0x10000) * 0x10000
+}
+
+/// The pool for two back buffers of `output` and two interface planes of
+/// `plane` (triple buffering off, as the settings have it), 16 MiB to spare,
+/// in 16 MiB steps; never below the title's own 64 MiB.
+pub(crate) fn pool_size(output: (u32, u32), plane: (u32, u32)) -> u32 {
+    let need = 2 * plane_bytes(output.0, output.1) + 2 * plane_bytes(plane.0, plane.1) + (16 << 20);
+    (need.div_ceil(16 << 20) * (16 << 20)).max(64 << 20) as u32
+}
+
+/// What goes at [`POOL_SIZE`]: `mov ecx, size`.
+pub(crate) fn pool_size_code(size: u32) -> Vec<u8> {
+    let mut c = vec![0xb9];
+    c.extend(size.to_le_bytes());
+    c
+}
+
+/// The defaults with an interface plane: the title's two stores, then
+/// `uiResolution` and `uiOverlay` (rcx: the settings). Run from a page of
+/// our own ([`defaults_code`] jumps to it).
+pub(crate) fn defaults_stub(width: u32, height: u32) -> Vec<u8> {
+    let mut c = DEFAULTS.bytes[..17].to_vec(); // the title's default size stored
+    c.extend([0x48, 0xb8]); // mov rax, height << 32 | width
+    c.extend((u64::from(height) << 32 | u64::from(width)).to_le_bytes());
+    c.extend([0x48, 0x89, 0x81, 0xec, 0x01, 0x00, 0x00]); // mov [rcx+1ech], rax
+    c.extend([0xc6, 0x81, 0xe8, 0x01, 0x00, 0x00, 0x01]); // mov byte [rcx+1e8h], 1
+    c.push(0xc3);
+    c
+}
+
+/// What goes at [`DEFAULTS`]: `mov rax, stub ; jmp rax`, the rest `int3`.
+pub(crate) fn defaults_code(stub: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb8];
+    c.extend(stub.to_le_bytes());
+    c.extend([0xff, 0xe0]);
+    c.resize(DEFAULTS.bytes.len(), 0xcc);
+    c
+}
+
+/// A page of our own, read and run only, holding `code`; kept for the run.
+#[cfg(windows)]
+fn code_page(code: &[u8]) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a fresh page of our own; written, then made read-and-run.
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if page.is_null() || code.len() > 0x1000 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+        let mut old = 0;
+        if VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
+        Some(page as u64)
+    }
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -407,12 +589,8 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
         // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
         // its own 3840x2160 plane over the scene, as Series S draws it, so the
         // HUD keeps its 4K proportions instead of growing with fewer lines.
-        let split_code = ui_plane::requested(
-            (w, h),
-            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
-            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
-            std::env::var_os("VICTORY_PLANES").as_deref(),
-        )
+        let custom = requested_ui_plane((w, h));
+        let split_code = (custom.is_none() && legacy_ui_plane((w, h)))
         .then(|| ui_plane::output_code(w, h))
         .flatten()
         .filter(|_| unsafe {
@@ -421,7 +599,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
                 .all(|site| matches(base, size, site) == Patched::Done)
         });
         if let Some(code) = split_code {
-            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            let value = format!("{w}x{h} scene output, 3840x2160 interface plane");
             asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
             asked.push((&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec(), value.clone()));
             asked.push((&OUTPUT, code, value));
@@ -430,7 +608,9 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
             if (w, h) != (3840, 2160) {
                 asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
             }
-            if viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref()) {
+            if custom.is_none()
+                && viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref())
+            {
                 asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
             }
         }
@@ -440,7 +620,7 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
     }
     let mut upscaler = asked_upscaler();
     if let Some(s) = asked_ffx_scale() {
-        if ffx_fits(output, s) {
+        if ffx_fits(output, s, ffx_on_host()) {
             asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
         } else {
             // Picking FidelityFX anyway would crash at its own scale too.
@@ -478,11 +658,66 @@ pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
             site.what
         );
     }
+    if let Some(output) = output {
+        // SAFETY: the caller's promise.
+        unsafe { apply_ui_plane(base, size, output) };
+    }
+}
+
+/// Applies an explicit interface size after the scene output has been set.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_ui_plane(base: usize, size: usize, output: (u32, u32)) {
+    let Some(plane) = requested_ui_plane(output) else { return };
+    let check = pool_check_code();
+    // SAFETY: the caller keeps the image mapped. All sites are checked before editing.
+    unsafe {
+        let pool_check = matches(base, size, &POOL_CHECK);
+        let end = POOL_CHECK.at + POOL_CHECK.bytes.len();
+        let already_patched = end <= size && {
+            let bytes = std::slice::from_raw_parts(
+                (base + POOL_CHECK.at) as *const u8, POOL_CHECK.bytes.len(),
+            );
+            bytes.starts_with(&check) && bytes[check.len()..] == POOL_CHECK.bytes[check.len()..]
+        };
+        if (pool_check != Patched::Done && !already_patched)
+            || matches(base, size, &POOL_SIZE) != Patched::Done
+            || matches(base, size, &DEFAULTS) != Patched::Done
+        {
+            tracing::warn!(?plane, "resolution: interface plane sites differ from the expected bytes");
+            return;
+        }
+        let Some(stub) = code_page(&defaults_stub(plane.0, plane.1)) else {
+            tracing::warn!(?plane, "resolution: no code page for the interface plane");
+            return;
+        };
+        let pool = pool_size(output, plane);
+        if (!already_patched && write(base, size, &POOL_CHECK, &check) != Patched::Done)
+            || write(base, size, &POOL_SIZE, &pool_size_code(pool)) != Patched::Done
+            || write(base, size, &DEFAULTS, &defaults_code(stub)) != Patched::Done
+        {
+            tracing::warn!(?plane, "resolution: interface plane could not be enabled");
+            return;
+        }
+        tracing::info!(?output, ?plane, pool_mib = pool >> 20, "resolution: interface plane enabled");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_ui_plane_uses_the_effective_scene_output() {
+        assert_eq!(custom_ui_plane((2560, 1440), "1", None), Some((3840, 2160)));
+        assert_eq!(custom_ui_plane((1920, 1080), "1", None), None);
+        assert_eq!(custom_ui_plane((1920, 1080), "3840x2160", Some("0")), None);
+        assert_eq!(custom_ui_plane((1920, 1080), "3840x2160", None), Some((3840, 2160)));
+        assert_eq!(pool_size((1920, 1080), (3840, 2160)), 96 << 20);
+        assert_eq!(pool_size((2560, 1440), (3840, 2160)), 112 << 20);
+    }
 
     #[test]
     fn switches_parse() {
@@ -502,12 +737,21 @@ mod tests {
     #[test]
     fn fidelityfx_gets_only_the_sizes_the_title_takes() {
         assert_eq!(ffx_render((1920, 1080), 0.67), (1286, 723));
-        assert!(!ffx_fits(Some((1920, 1080)), 0.67));
+        assert!(!ffx_fits(Some((1920, 1080)), 0.67, false));
         let two_thirds = parse_render_scale("0.6666667").unwrap();
-        assert!(ffx_fits(Some((1920, 1080)), two_thirds));
-        assert!(ffx_fits(Some((1920, 1080)), 2.0 / 3.0));
-        assert!(!ffx_fits(Some((2560, 1440)), two_thirds));
-        assert!(!ffx_fits(None, two_thirds));
+        assert!(ffx_fits(Some((1920, 1080)), two_thirds, false));
+        assert!(ffx_fits(Some((1920, 1080)), 2.0 / 3.0, false));
+        assert!(!ffx_fits(Some((2560, 1440)), two_thirds, false));
+        assert!(!ffx_fits(None, two_thirds, false));
+    }
+
+    /// The PC upscaler takes any size: 1440p from 720p, 1080p from 540p.
+    #[test]
+    fn fidelityfx_on_the_host_takes_any_mode() {
+        assert!(ffx_fits(Some((2560, 1440)), 0.5, true));
+        assert!(ffx_fits(Some((1920, 1080)), 0.5, true));
+        assert_eq!(ffx_render((1920, 1080), 0.5), (960, 540));
+        assert!(!ffx_fits(None, 0.5, true));
     }
 
     /// The calls and loads in the bytes compared are the ones the

@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use windows::Win32::Graphics::Direct3D12::{D3D12_CACHED_PIPELINE_STATE, ID3D12PipelineState};
 
 thread_local! { static KEY: RefCell<Option<String>> = const { RefCell::new(None) }; }
@@ -12,6 +13,11 @@ thread_local! { static LIVE: Cell<bool> = const { Cell::new(false) }; }
 
 static NATIVE: OnceLock<String> = OnceLock::new();
 static RESTORED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn async_io() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPELINE_ASYNC_IO"))
+}
 
 pub(super) fn with<T>(key: &str, f: impl FnOnce() -> T) -> T {
     let old = KEY.with_borrow_mut(|k| k.replace(key.to_owned()));
@@ -63,7 +69,26 @@ pub(super) fn inventory(dir: &Path) -> HashSet<String> {
     found
 }
 
-fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
+/// Writes `blob` under `path` (its name and hash first, checked when it is
+/// read back: a file cut short or left empty by a crash is refused and the
+/// pipeline made again). `durable`: flushed to the disk before the rename,
+/// for `victory warm`, which runs alone and whose whole point is the files.
+///
+/// While the title plays nothing is flushed, and nothing is written on the
+/// worker that made the pipeline ([`save_later`]). With the cache on a
+/// rotating disk that the title's streaming keeps busy (io pressure 50 to
+/// 60 %), each flush forced a journal commit that waited
+/// seconds behind the title's reads: the pipeline workers sat in
+/// `jbd2_log_wait_commit` for 60 s of 100 sampled, and a draw that waited for
+/// its first-use pipeline waited for the disk (a 2.7 KB mesh shader with a
+/// 1.7 KB pixel shader took 10.5 s, past the 10 s budget of a pass over the
+/// screen). Worse, Wine's server, one thread that opens, renames and closes
+/// files for every thread of the process, then waited for the same journal
+/// (`do_get_write_access`) or for room in the disk's queue
+/// (`blk_mq_get_tag`), and every thread that asked it anything stood still
+/// with it: the log fell silent for up to 7 s, with the title's present
+/// taking 4 to 5 s.
+fn save(path: &Path, name: &str, blob: &[u8], durable: bool) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
@@ -73,7 +98,9 @@ fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
         f.write_all(name.as_bytes())?;
         f.write_all(blake3::hash(blob).as_bytes())?;
         f.write_all(blob)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, path)
     })();
@@ -81,6 +108,73 @@ fn save(path: &Path, name: &str, blob: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+/// A file for [`save_later`]'s thread, or a request to say when all those
+/// before it are written.
+enum Job {
+    Save(PathBuf, String, Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
+/// Files made during play that were not written because the thread's queue
+/// was full (the pipeline is used all the same; the next run makes it again).
+static NOT_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn store() -> Option<&'static SyncSender<Job>> {
+    static STORE: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1024);
+            std::thread::Builder::new()
+                .name("victory-pipeline-store".into())
+                .spawn(move || {
+                    for job in rx {
+                        match job {
+                            Job::Save(path, name, bytes) => {
+                                if let Err(e) = save(&path, &name, &bytes, false) {
+                                    tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
+                                }
+                            }
+                            Job::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .inspect_err(|e| tracing::warn!(error = %e, "no thread to save native pipelines"))
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+/// Saves `bytes` under `path` on a thread of its own, unflushed (see
+/// [`save`]): the worker that made the pipeline hands it to the draw that
+/// waits for it at once. A pipeline asked for again before its file is
+/// written is made again, as it was before it was first saved.
+fn save_later(path: PathBuf, name: &str, bytes: Vec<u8>) {
+    let Some(store) = store() else {
+        if let Err(e) = save(&path, name, &bytes, false) {
+            tracing::warn!(%e, file = %path.display(), "native pipeline not saved");
+        }
+        return;
+    };
+    if store.try_send(Job::Save(path, name.to_owned(), bytes)).is_err() {
+        let n = NOT_SAVED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(n, "native pipelines not saved: their writer is behind");
+        }
+    }
+}
+
+/// Waits (at most `most`) for the files handed to [`save_later`] so far to
+/// be written: at the end of a run.
+pub(super) fn flush(most: std::time::Duration) {
+    let Some(store) = store() else { return };
+    if let Err(error) = super::flush::queue(store, Job::Flush, most) {
+        tracing::warn!(%error, "native pipeline cache flush incomplete");
+    }
 }
 
 pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -116,7 +210,12 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
         Ok(code) => code,
         Err(err) => err.as_bytes(),
     });
-    if let Err(e) = save(&path, name, &bytes) {
+    // During play: written later, by another thread (see `save`).
+    if LIVE.get() && async_io() {
+        save_later(path, name, bytes);
+        return made;
+    }
+    if let Err(e) = save(&path, name, &bytes, true) {
         eprintln!(
             "Could not save generated geometry shader {}: {e}. Rerun play to resume.",
             path.display()
@@ -186,7 +285,8 @@ pub(super) fn pipeline(
         };
         std::fs::create_dir_all(path.parent().unwrap())
             .and_then(|_| {
-                std::fs::hard_link(&old, &path).or_else(|_| save(&path, name, &file[64..]))
+                std::fs::hard_link(&old, &path)
+                    .or_else(|_| save(&path, name, &file[64..], !LIVE.get() || !async_io()))
             })
             .map_err(|e| {
                 tracing::error!(%e, file = %path.display(), "native pipeline not saved");
@@ -205,7 +305,14 @@ pub(super) fn pipeline(
         return Err(windows::core::Error::empty());
     }
     let data = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), len) };
-    save(&path, name, data).map_err(|err| {
+    // A first use during play: the draw waiting for this pipeline gets it
+    // now; its file is written by another thread, unflushed (see `save`).
+    if LIVE.get() && async_io() {
+        save_later(path, name, data.to_vec());
+        super::library::MADE.fetch_add(1, Ordering::Relaxed);
+        return Ok(pso);
+    }
+    save(&path, name, data, true).map_err(|err| {
         tracing::error!(%err, file = %path.display(), "native pipeline not saved");
         windows::core::Error::empty()
     })?;
@@ -224,6 +331,11 @@ pub(super) fn warm() -> io::Result<()> {
     let jobs = jobs();
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["warm", "--jobs", &jobs.to_string()])
+        .env("DISABLE_LSFGVK", "1")
+        .env("DISABLE_LSFG", "1")
+        .env_remove("LSFGVK_PROFILE")
+        .env_remove("LSFG_PROCESS")
+        .env_remove("VICTORY_LSFG")
         .status()?;
     if status.success() {
         Ok(())

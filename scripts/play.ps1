@@ -1,14 +1,14 @@
 # Starts the title on Windows with the settings this fork is played with.
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -Fsr4K        PC FidelityFX (nativeaa, quality, balanced or performance), to 4K or -More @{VICTORY_OUTPUT='2560x1440'}
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$RayTracing,
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('nativeaa', 'quality', 'balanced', 'performance')][string]$Fsr4K,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )

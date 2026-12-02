@@ -38,6 +38,17 @@
 //!   level-of-detail queries (they depend on the other lanes of the quad
 //!   where they run), wave and quad operations, divisions (by zero in a
 //!   loop that never ran), anything with an effect.
+//! - [`DOM_LOADS`] (`VICTORY_DOM_LOADS=1`, not in [`DEFAULT`]): [`LOADS`]
+//!   across blocks, for raw buffer reads through a shader resource view: a
+//!   read made again in a block the first one dominates gives the first one's
+//!   result when no store, atomic, barrier or other call with an effect lies
+//!   on any path between them (a loop's way back starts afresh).
+//! - [`IMMUTABLE`] (`VICTORY_IMMUTABLE_LOADS=1`, not in [`DEFAULT`]): a read
+//!   of title memory's page directory (the root view `t254`, the host's copy
+//!   on the card, which only the host's copies between submissions change and
+//!   no program writes) is a value of its operands like arithmetic: with
+//!   [`REUSE`], the entry of an address looked up above serves again past the
+//!   note of a missing page (a store on a branch) and any other store.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -77,14 +88,33 @@ pub(crate) const WIDE: u32 = 64;
 /// notes). Not in [`DEFAULT`]: `VICTORY_HOIST_LOADS=1` adds it.
 /// From PastiiJay/klbf-lab (portB, after soldsawn).
 pub(crate) const HOIST: u32 = 128;
+/// [`LOADS`] across dominated blocks for raw SRV reads, while every path
+/// between them is free of effects (see the module's notes). Not in
+/// [`DEFAULT`]: `VICTORY_DOM_LOADS=1` adds it. From lucalocastro/VIctory-xmem
+/// fd19a206 (bit 128 there; here 128 is [`HOIST`]).
+pub(crate) const DOM_LOADS: u32 = 256;
+/// Reads of title memory's page directory taken as values of their operands
+/// (see the module's notes; nothing without [`REUSE`]). Not in [`DEFAULT`]:
+/// `VICTORY_IMMUTABLE_LOADS=1` adds it. The directory half of
+/// lobomfz/VIctory-xmem PR #166 (eirik200), recognised here by its handle
+/// instead of marked by the lowering; the records half is left out (records
+/// are off unless asked, and it needs the lowering).
+pub(crate) const IMMUTABLE: u32 = 512;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | DOM_LOADS | IMMUTABLE;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
+/// Not a pass, and not in [`ALL`]: the lowering of the card's own node test
+/// (`intersect.rs`, `bvh_hardware`) asks that both halves of a 32-bit box
+/// node be on the card and spanned by the descriptor, and gives a triangle
+/// that is not there the inline test's miss. `VICTORY_BVH_CARD_SPAN=1` adds
+/// it; a bit of the clean-up's set so that the shader cache keys on it. From
+/// lucalocastro/VIctory-xmem 2039e43b.
+pub(crate) const CARD_SPAN: u32 = 1024;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it), nor [`HOIST`].
-pub(crate) const DEFAULT: u32 = ALL & !WIDE & !HOIST;
+/// for it), nor [`HOIST`], [`DOM_LOADS`] or [`IMMUTABLE`].
+pub(crate) const DEFAULT: u32 = ALL & !WIDE & !HOIST & !DOM_LOADS & !IMMUTABLE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -112,6 +142,8 @@ pub static HOISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    /// [`DOM_LOADS`]: a raw SRV read in a memory region (`memory_regions`).
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -249,7 +281,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -966,8 +998,119 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// [`DOM_LOADS`]: per block, the memory region it starts in. A block
+    /// takes its ways in's last region only when they all end in the same
+    /// one; a way in not walked yet (a loop's way back) starts a new region at
+    /// the block. Anything with an effect (store, atomic, barrier, output)
+    /// starts a new region after it, so one on any branch cuts reuse through
+    /// the join. Regions are block numbers, or the number of blocks plus the
+    /// instruction that started them.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<usize> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    /// [`DOM_LOADS`]: the key of `i` when it is a raw buffer read through a
+    /// handle annotated as a raw buffer SRV (kind 11, no UAV, coherent or
+    /// ordered flag), in `region`. Handle, offset, mask and alignment must all
+    /// be those of the earlier read.
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+        {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
+    /// [`IMMUTABLE`]: whether `i` is a raw buffer read through the root
+    /// shader resource view of title memory's page directory
+    /// (`shader::SLOT_MEMORY` in `shader::ROOT_CBV_SPACE`, annotated as a raw
+    /// buffer SRV), as `Shader::root_srv_handle` makes it.
+    fn directory_read(&self, i: u32) -> bool {
+        use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY};
+        let call = |v: Option<&V>, name: &str| match v {
+            Some(&V::Inst(j)) => match &self.insts[j as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args),
+                _ => None,
+            },
+            _ => None,
+        };
+        let fields = |v: Option<&V>| match v {
+            Some(&V::Const(c)) => match &self.consts[c as usize].1 {
+                Const::Aggregate(words) => Some(
+                    words
+                        .iter()
+                        .map(|&w| self.int_k(V::Const(w)).map(|(_, x)| x))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+        {
+            return false;
+        }
+        let Some(annotate) = call(args.get(1), "dx.op.annotateHandle") else {
+            return false;
+        };
+        let Some(made) = call(annotate.get(1), "dx.op.createHandleFromBinding") else {
+            return false;
+        };
+        let slot = Some(u64::from(SLOT_MEMORY));
+        // Raw buffer SRV, no flags; register range `t254`..`t254` of the
+        // root space, resource class SRV (0).
+        fields(annotate.get(2)).is_some_and(|p| p.first() == Some(&Some(11)))
+            && fields(made.get(1))
+                .is_some_and(|b| b[..] == [slot, slot, Some(u64::from(ROOT_CBV_SPACE)), Some(0)])
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`DOM_LOADS`]: one walk
+    /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -977,7 +1120,11 @@ impl Module {
         // the read goes through a shader resource view) is a value of its operands.
         let hoist = passes & HOIST != 0;
         let quiet = hoist && !self.writes_memory();
+        // ([`IMMUTABLE`]) Only with [`REUSE`]: without it a pure read would
+        // lose [`LOADS`] too.
+        let immutable = passes & (IMMUTABLE | REUSE) == IMMUTABLE | REUSE;
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1060,6 +1207,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -1118,10 +1266,17 @@ impl Module {
                 if hoist && class == Effect::Reads && self.hoistable(i, quiet) {
                     class = Effect::Pure;
                 }
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                if immutable && class == Effect::Reads && self.directory_read(i) {
+                    class = Effect::Pure;
+                }
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -1144,6 +1299,7 @@ impl Module {
                     read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                 }
                 kept.push(i);
@@ -1686,6 +1842,186 @@ mod tests {
             then,
             other,
             join,
+        }
+    }
+
+    /// [`DOM_LOADS`] (lucalocastro fd19a206): a raw SRV read again in a
+    /// block the first one dominates, with nothing that writes or orders
+    /// memory (a store, a barrier) on any way between them nor round a loop,
+    /// gives the first one's result; a UAV, another offset or a store or
+    /// barrier on one side of the branch keeps the second read.
+    #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, barrier, back_edge, different_offset, same) in [
+            (false, false, false, false, false, true),
+            (false, true, false, false, false, false),
+            (false, false, true, false, false, false),
+            (false, false, false, true, false, false),
+            (true, false, false, false, false, false),
+            (false, false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let fence = m.function("dx.op.barrier", ty, Some(Attr::NoDuplicate), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if barrier {
+                m.call(other, fence, vec![op, x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next turn sees this store before it reaches the join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(
+                join,
+                load,
+                vec![op, h, if different_offset { y } else { x }],
+            );
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]],
+                "uav {uav} write {write} barrier {barrier} back edge {back_edge} offset {different_offset}"
+            );
+        }
+    }
+
+    /// [`DOM_LOADS`], [`IMMUTABLE`] and [`CARD_SPAN`] are bits of their own,
+    /// apart from [`HOIST`] and each other, and off unless asked.
+    #[test]
+    fn the_opt_in_bits_are_their_own() {
+        let bits = [FIRST, WIDE, HOIST, DOM_LOADS, IMMUTABLE, CARD_SPAN];
+        for (n, a) in bits.iter().enumerate() {
+            assert_eq!(a.count_ones(), 1);
+            assert!(bits[n + 1..].iter().all(|b| a & b == 0));
+            assert_eq!(a & (DEAD | FOLD | REUSE | FACTS | LOADS), 0);
+        }
+        assert_eq!(DEFAULT, DEAD | FOLD | REUSE | FACTS | LOADS | FIRST);
+        assert_eq!(MODULE & (DOM_LOADS | IMMUTABLE), DOM_LOADS | IMMUTABLE);
+        assert_eq!(ALL & CARD_SPAN, 0);
+    }
+
+    /// A raw buffer view made as `Shader::root_srv_handle` makes one, in
+    /// block `b`: register `slot` of `space`, resource class `class` (0 SRV,
+    /// 1 UAV), annotated with `kind`; and a raw buffer read through it.
+    fn root_view(m: &mut Module, b: usize, slot: u32, space: u32, class: u8, kind: u32) -> (V, V) {
+        let (i32t, i8t, i1t) = (m.int(32), m.int(8), m.int(1));
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let make = m.function(
+            "dx.op.createHandleFromBinding",
+            ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+        let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.f32", ty, Some(Attr::ReadOnly), false);
+        let r = m.i32(slot);
+        let fields = [r, r, m.i32(space), m.i8(class)];
+        let bind = m.aggregate(bind_ty, &fields);
+        let (op, no) = (m.i32(217), m.bool(false));
+        let h = m.call(b, make, vec![op, bind, r, no]);
+        let (op, zero, kind) = (m.i32(216), m.i32(0), m.i32(kind));
+        let desc = m.aggregate(props, &[kind, zero]);
+        (m.call(b, annotate, vec![op, h, desc]), load)
+    }
+
+    /// [`IMMUTABLE`] (lobomfz#166, directory half): the page directory's entry
+    /// of an address read above serves again past a store on one side of a
+    /// branch (the note of a missing page) and a barrier; a read of another
+    /// root view, of the directory's slot as a UAV, of another space, or of
+    /// another address is read again; nothing is reused from a block that
+    /// does not dominate the read, and the first read stays where it was.
+    #[test]
+    fn directory_reads_are_values_and_nothing_else_is() {
+        use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_FAULTS, SLOT_MEMORY};
+        let directory = (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE, 0, 11);
+        let faults = (u32::from(SLOT_FAULTS), ROOT_CBV_SPACE, 0, 11);
+        let as_uav = (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE, 1, 0x100b);
+        let other_space = (u32::from(SLOT_MEMORY), ROOT_CBV_SPACE + 1, 0, 11);
+        for (on, view, other_address, same) in [
+            (true, directory, false, true),
+            (false, directory, false, false),
+            (true, directory, true, false),
+            (true, faults, false, false),
+            (true, as_uav, false, false),
+            (true, other_space, false, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let (h, load) = root_view(&mut m, b, view.0, view.1, view.2, view.3);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            // The fault note: a store on one side; a barrier on the other.
+            m.call(other, writes, vec![x, y]);
+            let i32t = m.int(32);
+            let ty = m.func_ty(i32t, vec![i32t]);
+            let barrier = m.function("dx.op.barrier", ty, Some(Attr::NoDuplicate), false);
+            m.call(then, barrier, vec![x]);
+            // A read beside the first one's block only.
+            let beside = m.call(other, load, vec![op, h, x]);
+            m.call(other, writes, vec![beside, y]);
+            let second = m.call(join, load, vec![op, h, if other_address { y } else { x }]);
+            m.call(join, writes, vec![first, second]);
+            let passes = REUSE | LOADS | DOM_LOADS | if on { IMMUTABLE } else { 0 };
+            m.optimise(passes);
+            let label = format!("on {on} view {view:?} other address {other_address}");
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]],
+                "{label}"
+            );
+            // The read beside, at the first one's address past the note: the
+            // first one's entry when it is the directory's. The first read
+            // stays in the entry block, before the branch.
+            let value = on && view == directory;
+            assert_eq!(
+                stores(&m, other)[1],
+                vec![if value { first } else { beside }, y],
+                "{label}"
+            );
+            assert!(m.blocks[b].body.contains(&match first {
+                V::Inst(i) => i,
+                _ => unreachable!(),
+            }));
         }
     }
 

@@ -12,7 +12,7 @@
 //! they point at) to a stream of words; threads of ours run the stream, call
 //! by call and in order, through the list methods there were before, on a list
 //! of ours ([`Recording::back`]) that the title never sees. They begin while
-//! the title still records (every [`CHUNK`] words are handed over), several
+//! the title still records (every [`chunk_words`] words are handed over), several
 //! lists at a time. A submission goes into the line of submissions
 //! (`crate::queue::behind`) as it was made, by the recordings' names; the
 //! thread that serves the line goes on with it when they are translated.
@@ -40,6 +40,15 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
+
+/// Larger chunks cut the number of handovers and queue locks per recording.
+fn chunk_words() -> usize {
+    if crate::switch::vesper_perf() {
+        4096
+    } else {
+        CHUNK
+    }
+}
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -96,7 +105,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -123,7 +132,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -136,8 +145,8 @@ impl Front {
             return;
         }
         let fresh = held(&WORDS)
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(chunk_words() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -162,7 +171,32 @@ impl Front {
 }
 
 /// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+static WORDS: Mutex<SpareWords> = Mutex::new(SpareWords {
+    chunks: Vec::new(),
+    capacity: 0,
+});
+
+struct SpareWords {
+    chunks: Vec<Vec<u64>>,
+    capacity: usize,
+}
+
+impl SpareWords {
+    fn take(&mut self) -> Option<Vec<u64>> {
+        let chunk = self.chunks.pop()?;
+        self.capacity -= chunk.capacity();
+        Some(chunk)
+    }
+
+    fn give(&mut self, mut chunk: Vec<u64>, limit: usize) {
+        let capacity = chunk.capacity();
+        if self.chunks.len() < 1024 && capacity <= 16 * CHUNK && capacity <= limit - self.capacity {
+            chunk.clear();
+            self.chunks.push(chunk);
+            self.capacity += capacity;
+        }
+    }
+}
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 /// Recordings the title submitted that wait to be translated, in the order
@@ -319,12 +353,15 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    const SPARE_WORDS: usize = (16 << 20) / size_of::<u64>();
+    let limit = if crate::switch::vesper_perf() {
+        SPARE_WORDS
+    } else {
+        usize::MAX
+    };
     let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
-        }
+    for stream in streams {
+        words.give(stream, limit);
     }
 }
 
@@ -387,6 +424,7 @@ fn start() {
     }
     tracing::info!(
         threads,
+        chunk_words = chunk_words(),
         "list calls are written down and translated by threads of ours"
     );
 }
@@ -1144,5 +1182,21 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn spare_words_account_for_allocated_capacity() {
+        let mut pool = SpareWords {
+            chunks: Vec::new(),
+            capacity: 0,
+        };
+        pool.give(vec![42; 8], 8);
+        pool.give(Vec::with_capacity(1), 8);
+        assert_eq!(pool.capacity, 8);
+        assert!(pool.take().unwrap().is_empty());
+        assert!(pool.take().is_none());
+        assert_eq!(pool.capacity, 0);
+        pool.give(Vec::with_capacity(9), 8);
+        assert!(pool.take().is_none());
     }
 }

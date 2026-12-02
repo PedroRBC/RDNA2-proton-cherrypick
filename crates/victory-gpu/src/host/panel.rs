@@ -1,9 +1,9 @@
 //! Live translucent rounded-corner TrueType statistics HUD (`VICTORY_PANEL=1` or
-//! `VICTORY_PANEL=compact`).
+//! `VICTORY_PANEL=compact` or `fps`).
 //!
 //! Hotkeys (only while the game window has focus):
 //! - `F3` (tap): hide / show.
-//! - `Shift+F3`: toggle compact mode.
+//! - `Shift+F3`: next mode: full, compact, fps (just the frame rate).
 //! - `F3` held + arrow key: move to the corner in that direction (no wrap-around).
 //! - `F3` held + `+`/`=` or `-` (main row or keypad): one size step up or down
 //!   (one pixel of character width: about 7-12 %, the same on both axes).
@@ -47,11 +47,14 @@ const UPLOADS: usize = 4;
 const MODE_HIDDEN: u8 = 0;
 const MODE_FULL: u8 = 1;
 const MODE_COMPACT: u8 = 2;
+/// Just the frame rate (`VICTORY_PANEL=fps`).
+const MODE_FPS: u8 = 3;
 
 /// Layout size in units. One unit is a sixth of a regular-font character's
 /// width on both axes, so the panel always scales evenly.
 const FULL_SIZE: (u32, u32) = (660, 216);
 const COMPACT_SIZE: (u32, u32) = (420, 66);
+const FPS_SIZE: (u32, u32) = (150, 30);
 /// Gap to both screen edges of whichever corner the panel sits in.
 const MARGIN: i32 = 12;
 /// Character width in pixels, the panel's size, from smallest to largest.
@@ -113,16 +116,21 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
-fn initial_mode() -> u8 {
-    match std::env::var("VICTORY_PANEL")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("compact") | Some("2") => MODE_COMPACT,
-        Some("0") | Some("off") | Some("false") => MODE_HIDDEN,
+/// The mode a `VICTORY_PANEL` value names (`full` for anything else).
+fn mode_named(value: &str) -> u8 {
+    match value.trim() {
+        "compact" | "2" => MODE_COMPACT,
+        "fps" => MODE_FPS,
+        "0" | "off" | "false" => MODE_HIDDEN,
         _ => MODE_FULL,
     }
+}
+
+fn initial_mode() -> u8 {
+    std::env::var("VICTORY_PANEL")
+        .ok()
+        .as_deref()
+        .map_or(MODE_FULL, mode_named)
 }
 
 fn asked_scale() -> f64 {
@@ -161,19 +169,28 @@ fn mode_cell() -> &'static AtomicU8 {
     MODE.get_or_init(|| AtomicU8::new(initial_mode()))
 }
 
-/// Shows the full panel or hides it (the F1 settings menu's `VICTORY_PANEL`).
+/// Sets the panel's mode at once (the F1 settings menu's `VICTORY_PANEL`).
+pub(super) fn set_mode_named(value: &str) {
+    let mode = mode_named(value);
+    mode_cell().store(mode, Ordering::Relaxed);
+    if mode != MODE_HIDDEN {
+        last_visible_cell().store(mode, Ordering::Relaxed);
+    }
+}
+
+/// Shows the full panel or hides it.
+#[allow(dead_code)]
 pub(super) fn show(on: bool) {
-    mode_cell().store(if on { MODE_FULL } else { MODE_HIDDEN }, Ordering::Relaxed);
+    set_mode_named(if on { "full" } else { "off" });
 }
 
 fn last_visible_cell() -> &'static AtomicU8 {
     static LAST: OnceLock<AtomicU8> = OnceLock::new();
     LAST.get_or_init(|| {
         let init = initial_mode();
-        AtomicU8::new(if init == MODE_COMPACT {
-            MODE_COMPACT
-        } else {
-            MODE_FULL
+        AtomicU8::new(match init {
+            MODE_COMPACT | MODE_FPS => init,
+            _ => MODE_FULL,
         })
     })
 }
@@ -261,7 +278,7 @@ struct Hotkeys {
 
 impl Hotkeys {
     fn poll(&mut self) {
-        if !foreground_is_ours() {
+        if !foreground_is_ours() || crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
             *self = Hotkeys::default();
             return;
         }
@@ -278,10 +295,10 @@ impl Hotkeys {
         if f3 && !self.f3 {
             self.chorded = false;
             if key_down(VK_SHIFT) {
-                let next = if mode_cell().load(Ordering::Relaxed) == MODE_COMPACT {
-                    MODE_FULL
-                } else {
-                    MODE_COMPACT
+                let next = match mode_cell().load(Ordering::Relaxed) {
+                    MODE_FULL => MODE_COMPACT,
+                    MODE_COMPACT => MODE_FPS,
+                    _ => MODE_FULL,
                 };
                 mode_cell().store(next, Ordering::Relaxed);
                 last_visible_cell().store(next, Ordering::Relaxed);
@@ -568,6 +585,7 @@ fn upscaler() -> &'static Upscaler {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let fsr = |scale, name, short| Upscaler { scale, name, short };
         match var("VICTORY_FSR_4K").as_deref() {
+            Some("nativeaa") => fsr(1.0, "FSR 4 Native AA", "FSR4 AA"),
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
             Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
@@ -631,6 +649,7 @@ struct Snapshot {
     output_size: [u32; 2],
     render_size: [u32; 2],
     upscaler: &'static Upscaler,
+    framegen: Option<bool>,
     mode_tag: String,
     proc_cpu_pct: f64,
     proc_cores: f64,
@@ -663,6 +682,30 @@ struct Snapshot {
     commit_left: u64,
     mem_load_pct: u32,
     bars_ms: Vec<f32>,
+}
+
+impl Snapshot {
+    fn badge(&self, mode: u8) -> String {
+        let compact = mode == MODE_COMPACT;
+        let [ow, oh] = self.output_size;
+        let [rw, rh] = self.render_size;
+        let upscaler = if compact { self.upscaler.short } else { self.upscaler.name };
+        let size = if self.render_size == self.output_size {
+            format!("{ow}x{oh} [Native]")
+        } else {
+            format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
+        };
+        let fg = match self.framegen {
+            None => "OFF",
+            Some(false) => "IDLE",
+            Some(true) => "ON",
+        };
+        if compact {
+            format!("{size} | FG:{fg}")
+        } else {
+            format!("VIctory {} | {} | {size} | FG:{fg}", env!("VICTORY_BUILD"), self.mode_tag)
+        }
+    }
 }
 
 struct GdiSurface {
@@ -959,29 +1002,14 @@ impl GdiSurface {
             COL_BG,
         );
 
+        if mode == MODE_FPS {
+            let head = format!("{:5.1} FPS", s.fps);
+            self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
+            return;
+        }
         let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
-        // The size the title renders at, the output size, and what scales it;
-        // just the size when it renders at the output size.
-        let sizes = |upscaler: &str| {
-            let [ow, oh] = s.output_size;
-            let [rw, rh] = s.render_size;
-            if s.render_size == s.output_size {
-                format!("{ow}x{oh} [Native]")
-            } else {
-                format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
-            }
-        };
-        let badge = if compact {
-            format!("{} | FG:OFF", sizes(s.upscaler.short))
-        } else {
-            format!(
-                "VIctory {} | {} | {} | FG:OFF",
-                env!("VICTORY_BUILD"),
-                s.mode_tag,
-                sizes(s.upscaler.name)
-            )
-        };
+        let badge = s.badge(mode);
         self.text(
             self.font_bold,
             BADGE_X,
@@ -1429,10 +1457,10 @@ unsafe impl Send for GpuHud {}
 
 impl GpuHud {
     fn new(host: &Host, format: DXGI_FORMAT, mode: u8, advance: i32) -> Option<Self> {
-        let (wide, tall) = if mode == MODE_COMPACT {
-            COMPACT_SIZE
-        } else {
-            FULL_SIZE
+        let (wide, tall) = match mode {
+            MODE_COMPACT => COMPACT_SIZE,
+            MODE_FPS => FPS_SIZE,
+            _ => FULL_SIZE,
         };
         let gdi = GdiSurface::new(wide, tall, advance)?;
         let (w, h) = (gdi.w, gdi.h);
@@ -1609,12 +1637,18 @@ impl Panel {
         }
     }
 
-    pub(super) fn frame(&mut self, line: bool) {
+    pub(super) fn frame(&mut self, line: bool, framegen: Option<bool>) {
         self.keys.poll();
         let mode = mode_cell().load(Ordering::Relaxed);
         if mode == MODE_HIDDEN {
             self.frames = 0;
             return;
+        }
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot.framegen != framegen
+        {
+            snapshot.framegen = framegen;
+            self.changed = true;
         }
         let now = Instant::now();
         if self.frames == 0 && now.saturating_duration_since(self.last) > 2 * EVERY {
@@ -1717,6 +1751,7 @@ impl Panel {
             output_size: self.output_size,
             render_size: upscaler.render_size(self.output_size),
             upscaler,
+            framegen,
             mode_tag,
             proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
@@ -1763,9 +1798,10 @@ impl Panel {
         list: &HostList,
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        (frame_width, frame_height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        self.output_size = [width, height];
+        self.output_size = [frame_width, frame_height];
         for (_, presents) in &mut self.retired {
             *presents += 1;
         }
@@ -1914,6 +1950,30 @@ impl Panel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mode_names_resolve_including_fps() {
+        assert_eq!(mode_named("full"), MODE_FULL);
+        assert_eq!(mode_named("1"), MODE_FULL);
+        assert_eq!(mode_named("compact"), MODE_COMPACT);
+        assert_eq!(mode_named("2"), MODE_COMPACT);
+        assert_eq!(mode_named("fps"), MODE_FPS);
+        assert_eq!(mode_named("off"), MODE_HIDDEN);
+        assert_eq!(mode_named("0"), MODE_HIDDEN);
+    }
+
+    #[test]
+    fn badge_reports_confirmed_frame_generation() {
+        let mut snapshot = sample(false);
+        assert!(snapshot.badge(MODE_FULL).ends_with("FG:OFF"));
+        assert!(snapshot.badge(MODE_COMPACT).ends_with("FG:OFF"));
+        snapshot.framegen = Some(false);
+        assert!(snapshot.badge(MODE_FULL).ends_with("FG:IDLE"));
+        snapshot.framegen = Some(true);
+        for mode in [MODE_FULL, MODE_COMPACT] {
+            assert!(snapshot.badge(mode).ends_with("FG:ON"));
+        }
+    }
+
     fn sample(stress: bool) -> Snapshot {
         let g = |v: f64| (v * (1u64 << 30) as f64) as u64;
         let mut c = [0.0; COUNTERS];
@@ -1939,6 +1999,7 @@ mod tests {
             last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 0) }),
             output_size: if stress { [3840, 2160] } else { [2560, 1440] },
             render_size: if stress { [1920, 1080] } else { [2560, 1440] },
+            framegen: None,
             upscaler: if stress {
                 &Upscaler {
                     scale: 0.5,
@@ -2030,6 +2091,7 @@ mod tests {
                 for (mode, (wide, tall), mode_name) in [
                     (MODE_FULL, FULL_SIZE, "full"),
                     (MODE_COMPACT, COMPACT_SIZE, "compact"),
+                    (MODE_FPS, FPS_SIZE, "fps"),
                 ] {
                     for stress in [false, true] {
                         let surf = GdiSurface::new(wide, tall, advance).unwrap();

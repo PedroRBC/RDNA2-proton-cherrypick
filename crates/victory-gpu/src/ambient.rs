@@ -196,12 +196,7 @@ pub(crate) struct Band {
 pub(crate) fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
-        let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
-            std::env::var_os("VICTORY_BVH_BUILDER")
-                .is_some_and(|v| v == "1")
-                .then(|| "0.7,1.5".to_owned())
-        });
-        let band = parse_band(&asked?)?;
+        let band = rt_band_from_env(|name| std::env::var(name).ok())?;
         tracing::info!(
             least = band.least,
             most = band.most,
@@ -210,6 +205,10 @@ pub(crate) fn rt_band() -> Option<Band> {
         );
         Some(band)
     })
+}
+
+fn rt_band_from_env(env: impl FnOnce(&str) -> Option<String>) -> Option<Band> {
+    parse_band(&env("VICTORY_AMBIENT_RT")?)
 }
 
 fn parse_band(set: &str) -> Option<Band> {
@@ -1094,6 +1093,26 @@ mod tests {
         );
         assert_eq!(parse_band(""), None);
         assert_eq!(parse_band("x,1"), None);
+    }
+
+    #[test]
+    fn the_builder_does_not_enable_the_band() {
+        assert_eq!(
+            rt_band_from_env(|name| (name == "VICTORY_BVH_BUILDER").then(|| "1".to_owned())),
+            None
+        );
+        assert_eq!(
+            rt_band_from_env(|name| (name == "VICTORY_AMBIENT_RT").then(|| "0".to_owned())),
+            None
+        );
+        assert_eq!(
+            rt_band_from_env(|name| (name == "VICTORY_AMBIENT_RT").then(|| "0.7,1.5".to_owned())),
+            Some(Band {
+                least: 0.7,
+                most: 1.5,
+                level: 0.8,
+            })
+        );
     }
 
     #[test]

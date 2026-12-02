@@ -722,9 +722,21 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let source_count = batch::source_count();
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| {
+                if source_count == batch::SOURCES {
+                    make_wide_batch(&h.device)
+                } else {
+                    make_from(&h.device, batch::SOURCE)
+                }
+            });
             match made {
-                Ok(c) => Some(c),
+                Ok(c) => {
+                    if source_count == batch::SOURCES {
+                        tracing::info!(source_count, "batched indirect clamp ready (VICTORY_VESPER_PERF)");
+                    }
+                    Some(c)
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
                     None
@@ -732,6 +744,10 @@ fn batch_clamp() -> Option<&'static Clamp> {
             }
         })
         .as_ref()
+}
+
+fn make_wide_batch(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    make_from(device, &format!("#define WIDE_SOURCES\n{}", batch::SOURCE))
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -760,11 +776,12 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let source_count = batch::source_count();
     ids[0] = source.0;
     let others = recent
         .iter()
         .filter(|r| r.0 != source.0)
-        .take(batch::SOURCES - 1);
+        .take(source_count - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
@@ -781,7 +798,7 @@ pub(crate) fn open_batch(
         &dst,
         around(list, || before, false),
         budget,
-        sources,
+        &sources[..source_count],
         jobs,
         signature.as_ref().map(|s| (s, &upload, offset)),
     );
@@ -3605,6 +3622,77 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 "record {i} of kind {kind}: {:?}",
                 records[i].1
             );
+        }
+    }
+
+    #[test]
+    fn batch_has_room_for_eight_sources() {
+        assert_eq!(batch::SOURCES, 8);
+        let mut memory = vec![0u32; batch::TABLE as usize / 4];
+        let ids = std::array::from_fn::<_, { batch::SOURCES }, _>(|i| i as u64 + 1);
+        // SAFETY: the allocation holds the table and no list runs.
+        let mut table = unsafe { batch::Table::new(memory.as_mut_ptr().cast(), 0, ids) };
+        assert_eq!(table.place(8, 0, 0), Some(0));
+        assert_eq!(memory[4] & 7, 7);
+        assert_eq!(table.place(0, 0, 0), None);
+    }
+
+    #[test]
+    fn wide_batch_reads_all_eight_buffers_on_d3d12() {
+        let Some(mut gpu) = WarpHarness::new().or_else(|| WarpHarness::on(false)) else {
+            eprintln!("no D3D12 adapter for the wide clamp test");
+            return;
+        };
+        let pass = make_wide_batch(&gpu.device).expect("wide clamp shader must compile");
+        let inputs = std::array::from_fn::<_, { batch::SOURCES }, _>(|i| {
+            let mapped = gpu.shared_buffer(256);
+            // SAFETY: four aligned dwords in this buffer, with no GPU work in flight.
+            unsafe { mapped.1.cast::<[u32; 4]>().write([i as u32 + 1, 1, 0, 0]) };
+            mapped
+        });
+        let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = gpu.shared_buffer(batch::TABLE);
+        let bytes = batch::SLOT as u64 * batch::SOURCES as u64;
+        let (back, back_ptr, _) = gpu.shared_buffer(bytes);
+        let dst = gpu.default_uav(bytes);
+        // SAFETY: the budget is mapped and the list has not run.
+        unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+        batch::record(
+            &pass,
+            &gpu.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            std::array::from_fn::<_, { batch::SOURCES }, _>(|i| inputs[i].2),
+            table_gpu,
+        );
+        let ids = std::array::from_fn::<_, { batch::SOURCES }, _>(|i| i as u64 + 1);
+        // SAFETY: the table is mapped and the list has not run.
+        let mut table = unsafe { batch::Table::new(table_ptr, 0, ids) };
+        for (i, id) in ids.into_iter().enumerate() {
+            assert_eq!(
+                table.place(id, 0, 0),
+                Some(i as u64 * u64::from(batch::SLOT))
+            );
+        }
+        // SAFETY: the clamp leaves dst in INDIRECT_ARGUMENT and both buffers are live.
+        unsafe {
+            gpu.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            gpu.list.CopyBufferRegion(&back, 0, &dst, 0, bytes);
+        }
+        gpu.submit_and_wait();
+        for i in 0..batch::SOURCES {
+            // SAFETY: this slot is in the mapped readback buffer and the copy has finished.
+            let read = unsafe {
+                back_ptr
+                    .add(i * batch::SLOT as usize)
+                    .cast::<[u32; 4]>()
+                    .read()
+            };
+            assert_eq!(read, [i as u32 + 1, 1, 0, 0]);
         }
     }
 

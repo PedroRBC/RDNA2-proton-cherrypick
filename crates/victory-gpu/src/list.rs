@@ -125,13 +125,16 @@ struct List {
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
-    /// list is cut at its waits for memory values ([`cut`]).
+    /// list is cut at memory waits and at compacted BVH size copies.
     #[cfg(windows)]
     earlier: Vec<Part>,
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// The current list starts with a CPU copy of a compacted BVH size.
+    #[cfg(windows)]
+    after_bvh_size: bool,
     /// Of a list the title has: what it wrote down ([`thin`]; then there is
     /// no `host`).
     #[cfg(windows)]
@@ -143,6 +146,7 @@ struct List {
 #[cfg(windows)]
 struct Part {
     waits: Vec<ValueWait>,
+    after_bvh_size: bool,
     host: crate::host::HostList,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
@@ -365,7 +369,6 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     };
-    current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(
@@ -373,10 +376,23 @@ fn cut(this: This, wait: ValueWait) {
             "a list is cut at a wait for a memory value"
         );
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
-    }
+    split_part(list, fresh, vec![wait], false);
+}
+
+#[cfg(windows)]
+fn split_part(
+    list: &mut List,
+    fresh: crate::host::HostList,
+    waits: Vec<ValueWait>,
+    after_bvh_size: bool,
+) {
+    let done = list.host.replace(fresh).expect("the part being cut");
+    done.close();
+    list.earlier.push(Part {
+        waits: std::mem::replace(&mut list.gate, waits),
+        after_bvh_size: std::mem::replace(&mut list.after_bvh_size, after_bvh_size),
+        host: done,
+    });
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -386,8 +402,8 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
-/// Whether list `this` recorded a wait for a memory value (with waits cut
-/// into lists).
+/// Whether list `this` needs submission boundaries for memory waits or
+/// copies of compacted BVH sizes.
 #[cfg(windows)]
 pub(crate) fn cut_list(this: This) -> bool {
     if this.is_null() {
@@ -396,20 +412,86 @@ pub(crate) fn cut_list(this: This) -> bool {
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || !list.gate.is_empty()
+    !list.earlier.is_empty()
+        || !list.gate.is_empty()
+        || bvh_size_boundary(list.after_bvh_size, list.host.as_ref())
 }
 
-/// What a queue is given for submitted lists that were cut at their waits:
+#[cfg(windows)]
+fn writes_bvh_size(host: &crate::host::HostList) -> bool {
+    host.bvh_size_written
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn bvh_size_boundary(after_bvh_size: bool, host: Option<&crate::host::HostList>) -> bool {
+    after_bvh_size || host.is_some_and(writes_bvh_size)
+}
+
+#[cfg(windows)]
+pub(crate) fn bvh_size_cut(this: This) -> bool {
+    // SAFETY: a closed title list (or null), as in cut_list.
+    let Some(list) = (unsafe { this.cast::<List>().as_ref() }) else {
+        return false;
+    };
+    bvh_size_boundary(list.after_bvh_size, list.host.as_ref())
+        || list
+            .earlier
+            .iter()
+            .any(|part| bvh_size_boundary(part.after_bvh_size, Some(&part.host)))
+}
+
+/// What a queue is given for submitted lists that were cut:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+#[cfg(windows)]
+type DetachedPart = (Vec<ValueWait>, bool, Detached);
+
+#[cfg(windows)]
+fn detach_recording(this: This) -> Option<Vec<DetachedPart>> {
+    // SAFETY: one of our non-null lists, closed and submitted: nothing
+    // records into it until the title resets it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let host = detach_host(list)?;
+    let earlier = std::mem::take(&mut list.earlier);
+    let gate = std::mem::take(&mut list.gate);
+    let after_bvh_size = std::mem::take(&mut list.after_bvh_size);
+    let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut pieces: Vec<DetachedPart> = earlier
+        .into_iter()
+        .map(|part| {
+            (
+                part.waits,
+                part.after_bvh_size,
+                Detached {
+                    host: part.host,
+                    _uploads: Vec::new(),
+                    _state: Default::default(),
+                },
+            )
+        })
+        .collect();
+    pieces.push((
+        gate,
+        after_bvh_size,
+        Detached {
+            host,
+            _uploads: uploads,
+            _state: state,
+        },
+    ));
+    Some(pieces)
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
-/// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
+/// new entry starts at memory waits and where a CPU copy may need a BVH
+/// size from previous GPU work. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
 /// last.
 /// shortcut: a list the submission names a second time runs again only if
@@ -418,6 +500,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    let mut after_size_write = false;
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
@@ -431,49 +514,24 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
-                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
+                        tracing::warn!("a list named twice across submission boundaries runs once");
                     });
                 }
             }
             continue;
         }
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = detach_host(list) else {
+        let Some(pieces) = detach_recording(this) else {
             continue;
         };
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        let single = pieces.len() == 1 && pieces[0].0.is_empty();
         let mut last = None;
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
+        for (waits, after_bvh_size, detached) in pieces {
+            if !waits.is_empty() || after_bvh_size || after_size_write {
                 parts.push((waits, Vec::new(), Vec::new()));
             }
+            // A different thin list may have recorded the CPU copy before
+            // this writer was recognized, even when submitted after it.
+            after_size_write = writes_bvh_size(detached.host());
             let entry = parts.len() - 1;
             let (_, taken, order) = &mut parts[entry];
             let place = taken.len();
@@ -486,6 +544,44 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
+}
+
+/// A submission with BVH cuts can reuse a recording on both sides of a
+/// boundary. Keep each recording once and index it in every group that runs it.
+#[cfg(windows)]
+pub(crate) fn detach_repeated_parts(
+    lists: &[This],
+    first_cut: usize,
+) -> (Vec<Detached>, Vec<(Vec<ValueWait>, Vec<usize>)>) {
+    let mut taken: Vec<DetachedPart> = Vec::new();
+    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::new();
+    let mut groups = vec![(Vec::new(), Vec::new())];
+    let mut start_next_group = false;
+    for (index, &this) in lists.iter().enumerate().filter(|(_, l)| !l.is_null()) {
+        let pieces = if let Some((_, pieces)) = seen.iter().find(|(l, _)| *l == this) {
+            pieces.clone()
+        } else {
+            let Some(pieces) = detach_recording(this) else {
+                continue;
+            };
+            let start = taken.len();
+            taken.extend(pieces);
+            let pieces = start..taken.len();
+            seen.push((this, pieces.clone()));
+            pieces
+        };
+        start_next_group |= index == first_cut;
+        for i in pieces {
+            let (waits, after_bvh_size, detached) = &taken[i];
+            if !waits.is_empty() || *after_bvh_size || start_next_group {
+                groups.push((waits.clone(), Vec::new()));
+            }
+            start_next_group = writes_bvh_size(detached.host());
+            groups.last_mut().unwrap().1.push(i);
+        }
+    }
+    groups.retain(|(_, order)| !order.is_empty());
+    (taken.into_iter().map(|(_, _, list)| list).collect(), groups)
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
@@ -650,6 +746,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         gate: Vec::new(),
         #[cfg(windows)]
+        after_bvh_size: false,
+        #[cfg(windows)]
         thin: Default::default(),
     });
     #[cfg(not(windows))]
@@ -710,6 +808,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.after_bvh_size = false;
         if list.borrow_recording && list.host.is_none() {
             list.host = fresh_list();
             if list.host.is_none() {
@@ -934,15 +1033,37 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// A copy of title memory that `list` records: on the card at its place in
 /// the list ([`crate::host::HostList::place_copy`]), or at submission.
 #[cfg(windows)]
-fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
-    if len == 0 {
+fn buffer_copy(this: This, to: *mut u8, from: *const u8, len: usize) {
+    let Some(list) = host_list(this).filter(|_| len != 0) else {
         return;
-    }
+    };
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
     } else {
-        list.defer_copy(to, from, len);
+        let after_size = crate::memory::bvh_size_source(from as u64, len as u64);
+        defer_buffer_copy(this, to, from, len, after_size);
     }
+}
+
+#[cfg(windows)]
+fn defer_buffer_copy(this: This, to: *mut u8, from: *const u8, len: usize, after_size: bool) {
+    if after_size {
+        // SAFETY: a live list with a single recorder, and no active borrow
+        // of its host list.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let current = list.host.as_ref().expect("a host list for the copy");
+        if current.untouched() {
+            list.after_bvh_size = true;
+        } else if let Some(fresh) = fresh_list() {
+            split_part(list, fresh, Vec::new(), true);
+        } else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("no host list after a compacted BVH size write"));
+        }
+    }
+    host_list(this)
+        .expect("a host list for the copy")
+        .defer_copy(to, from, len);
 }
 
 /// Buffer to buffer: both are host memory, copied at submission.
@@ -955,11 +1076,11 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if host_list(this).is_some()
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        buffer_copy(this, list, to, from, len as usize);
+        buffer_copy(this, to, from, len as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -992,12 +1113,13 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
+        use windows::core::Interface;
         let Some(list) = host_list(this) else {
             return;
         };
         if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            crate::resource::whole_copy(dst),
+            crate::resource::whole_copy(src),
         ) {
             if unlike(dst, src) {
                 return;
@@ -1009,23 +1131,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // in the source state as the copy's destination (run 205's
             // debug layer: "CopyResource with its destination in the
             // COPY_SOURCE state", 37 times, a 2560x1440 depth texture).
-            // Only the two state changes and the copy are left out: what
-            // is noted of the textures stays as it was. After
-            // triippywhale 6e502b3b.
-            let same =
-                windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            // Leave the copy and its state changes out. After triippywhale 6e502b3b.
+            let same = to.texture.as_raw() == from.texture.as_raw();
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
+            if crate::texture::title_written(&from.texture) {
+                crate::texture::upload(list, src, &from.texture);
             }
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
-            // (Which of it, before it counts as copied into: an upload
-            // asked for on another thread from then on finds both.)
-            crate::texture::note_gpu_written(list, dst, None);
-            crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1043,14 +1158,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            unsafe { list.list.CopyResource(&to.texture, &from.texture) };
+            texture_copied(list, dst, &to, None);
             #[cfg(feature = "diagnostics")]
             crate::capture::trace(list, &[dst as usize], &[], "after-copy");
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
-            buffer_copy(this, list, to, from, a.min(b) as usize);
+            buffer_copy(this, to, from, a.min(b) as usize);
         }
     }
     #[cfg(not(windows))]
@@ -1096,7 +1212,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to) = crate::resource::whole_copy(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels into a
             // host buffer of ours; once it has run they go to the title's
             // buffer (`HostList::defer_read_back`). The title reads two tiny
@@ -1132,12 +1248,16 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        if unlike(dst.resource, src.resource) {
+        if dst.kind == FOOTPRINT || unlike(dst.resource, src.resource) {
             return;
         }
+        let Some(dst_sub) =
+            crate::resource::host_subresource(dst.resource, &to, dst.footprint.offset as u32)
+        else {
+            return;
+        };
+        let to_texture = &to.texture;
         let mut from = src;
-        // Both sides are the same subresource of one host texture (set below).
-        let mut same = false;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1171,25 +1291,25 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some((texture, src_sub)) =
+                source_subresource(src.resource, src.footprint.offset as u32)
+            else {
                 return;
             };
+            let texture = &texture.texture;
             // The same subresource of one host texture on both sides (two
-            // title textures over one memory): not a copy the host allows.
-            // The states and the copy are left out below; the rest is
-            // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            // title textures over one memory) has nothing to copy.
+            if texture.as_raw() == to_texture.as_raw() && src_sub == dst_sub {
+                SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
-            if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
-            }
+            ensure_state(list, src.resource, COPY_SOURCE);
             from.resource = texture.as_raw().cast_const().cast();
+            from.footprint.offset = u64::from(src_sub);
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1203,7 +1323,7 @@ extern "system" fn copy_texture_region(
         // textures' bytes wherever nothing was baked, runs n01 and textures-1.)
         let over = 2;
         if over != 0
-            && crate::texture::title_written(to)
+            && crate::texture::title_written(to_texture)
             && !crate::texture::host_wrote(dst.resource as usize)
         {
             // One a list uploaded, or a draw sampled, holds the title's.
@@ -1214,31 +1334,26 @@ extern "system" fn copy_texture_region(
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    crate::texture::zeros(list, host, to_texture);
                 }
             } else {
-                crate::texture::upload(list, dst.resource, to);
+                crate::texture::upload(list, dst.resource, to_texture);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
-        crate::texture::note_gpu_written(list, dst.resource, Some(dst.footprint.offset as u32));
-        crate::texture::host_written(dst.resource);
-        if same {
-            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
+        to_location.resource = to_texture.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
                 // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                let (d, b) = unsafe { (to_texture.GetDesc(), host_box.map(|b| *b)) };
                 format!(
                     "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                     dst.resource,
@@ -1270,11 +1385,42 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        texture_copied(list, dst.resource, &to, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         crate::capture::trace(list, &[dst.resource as usize], &[], "after-copy");
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+fn source_subresource(
+    this: This,
+    sub: u32,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
+    let mut copy = crate::resource::host_copy(this)?;
+    if crate::resource::host_subresource(this, &copy, sub).is_none() {
+        crate::resource::want_level(this, 0);
+        copy = crate::resource::host_copy(this)?;
+    }
+    let index = crate::resource::host_subresource(this, &copy, sub)?;
+    Some((copy, index))
+}
+
+#[cfg(windows)]
+fn texture_copied(
+    list: &crate::host::HostList,
+    dst: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    sub: Option<u32>,
+) {
+    crate::texture::note_gpu_written(list, dst, copy, sub);
+    crate::texture::host_written(dst);
+    if crate::resource::placed_copied() {
+        for (view, levels) in crate::resource::placed_twins(dst) {
+            crate::texture::twin_copy(list, &view, levels, copy, sub);
+        }
+    }
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1306,7 +1452,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
+        .ok_or("no host texture subresource")?;
+    let texture = &texture.texture;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1317,6 +1465,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1369,10 +1518,11 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        && let (Some(to), Some((from, src_sub))) = (
+            crate::resource::whole_copy(dst),
+            source_subresource(src, src_sub),
         )
+        && let Some(dst_sub) = crate::resource::host_subresource(dst, &to, dst_sub)
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
@@ -1382,7 +1532,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src) || to.texture.as_raw() == from.texture.as_raw() {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
@@ -1390,41 +1540,55 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::note_gpu_written(list, dst, Some(dst_sub));
-        crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+        let resolved = unsafe {
+            let (a, b) = (to.texture.GetDesc(), from.texture.GetDesc());
             let format = if crate::resource::stands_in(dst) {
                 a.Format
             } else {
                 DXGI_FORMAT(format as i32)
             };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            let dimensions = |d: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+                              sub: u32| {
+                let mip = sub % u32::from(d.MipLevels.max(1));
+                (
+                    d.Width.checked_shr(mip).unwrap_or(0).max(1),
+                    d.Height.checked_shr(mip).unwrap_or(0).max(1),
+                )
+            };
+            let (a, b) = (dimensions(a, dst_sub), dimensions(b, src_sub));
+            if a == b {
                 list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                    .ResolveSubresource(&to.texture, dst_sub, &from.texture, src_sub, format);
+                true
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: a.0.min(b.0) as i32,
+                    bottom: a.1.min(b.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
-                    to,
+                    &to.texture,
                     dst_sub,
                     0,
                     0,
-                    from,
+                    &from.texture,
                     src_sub,
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+                true
+            } else {
+                false
             }
+        };
+        if resolved {
+            texture_copied(list, dst, &to, Some(dst_sub));
         }
     }
     #[cfg(not(windows))]
@@ -1557,6 +1721,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
+            return;
+        }
+        if crate::memory::bvh_size_source(src, len as u64) {
+            defer_buffer_copy(this, dst as *mut u8, src as *const u8, len, true);
             return;
         }
         list.defer(move || {
@@ -2511,6 +2679,66 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn bvh_size_copy_observes_each_write_to_a_reused_slot() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; the BVH size copy was not tested");
+            return;
+        };
+        let mut prior = boxed(0, std::ptr::null(), false);
+        let mut first = boxed(0, std::ptr::null(), false);
+        let mut next = boxed(0, std::ptr::null(), false);
+        let preceding: This = std::ptr::from_mut(prior.as_mut()).cast();
+        let producer: This = std::ptr::from_mut(first.as_mut()).cast();
+        let consumer: This = std::ptr::from_mut(next.as_mut()).cast();
+        let (mut slot, mut a, mut b) = (8u64, 0u64, 0u64);
+        let (mut prior_list, mut same_list, mut next_list) = (0u64, 0u64, 0u64);
+        let source = (&raw mut slot).cast::<u8>();
+        let (a_ptr, b_ptr) = ((&raw mut a).cast(), (&raw mut b).cast());
+        let result = |this, value: u64| {
+            let list = host_list(this).unwrap();
+            let (upload, bytes) = host.upload_buffer(8).unwrap();
+            let readback = host.read_back_buffer(8).unwrap();
+            // SAFETY: live buffers of eight bytes, and an open host list.
+            unsafe {
+                bytes.cast::<u64>().write(value);
+                list.list.CopyBufferRegion(&readback, 0, &upload, 0, 8);
+            }
+            list.keep(&upload);
+            list.defer_read_back(readback, source, [8, 1, 8]);
+            list.bvh_size_written
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        };
+        // The fixture uses readback to make the size GPU-written and
+        // CPU-visible, with the eligibility decision supplied explicitly.
+        let copy_size = |dst| defer_buffer_copy(producer, dst, source, 8, true);
+        // The first copy was translated before its producer, although
+        // Execute submits that producer first.
+        buffer_copy(producer, (&raw mut prior_list).cast(), source, 8);
+        result(preceding, 64);
+        result(producer, 128);
+        copy_size(a_ptr);
+        buffer_copy(producer, (&raw mut same_list).cast(), a_ptr, 8);
+        result(producer, 256);
+        copy_size(b_ptr);
+        buffer_copy(consumer, (&raw mut next_list).cast(), b_ptr, 8);
+        assert_eq!(close(preceding), S_OK);
+        assert_eq!(close(producer), S_OK);
+        assert_eq!(close(consumer), S_OK);
+
+        assert!(cut_list(preceding));
+        for (waits, lists, order) in detach_parts(&[preceding, producer, consumer]) {
+            assert!(waits.is_empty());
+            host.execute_late(lists, order);
+        }
+        crate::host::settle_for_fence();
+        assert_eq!(
+            (prior_list, a, b, same_list, next_list),
+            (64, 128, 256, 128, 256)
+        );
+    }
 
     /// A 32-bit wait compares the bits under its mask; 64-bit ones have none.
     #[test]

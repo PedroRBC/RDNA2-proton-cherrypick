@@ -51,6 +51,17 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    if ["LSFGVK_PROFILE", "LSFG_PROCESS"].iter().any(|key| std::env::var_os(key).is_some()) {
+        // SAFETY: before starting workers. Wine uses the Windows environment
+        // for children and the host Vulkan layer keeps the Unix environment.
+        unsafe {
+            std::env::set_var("DISABLE_LSFGVK", "1");
+            std::env::set_var("DISABLE_LSFG", "1");
+            std::env::remove_var("LSFGVK_PROFILE");
+            std::env::remove_var("LSFG_PROCESS");
+            std::env::set_var("VICTORY_LSFG", "1");
+        }
+    }
     if execute {
         check_cpu_features()?;
     }
@@ -60,6 +71,7 @@ pub fn run(
     victory_hle::modules::lifecycle::pixels_one_for_one();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr_output = fsr.map(|_| fsr_4k::requested_output()).transpose()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -72,15 +84,15 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    if execute {
+    if execute && std::env::var_os("VICTORY_WARM").is_none_or(|value| value != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
-    let image = if let Some(preset) = fsr {
+    let image = if let Some((preset, output)) = fsr.zip(fsr_output) {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
             "FSR 4K requires Series X mode"
         );
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
@@ -90,22 +102,26 @@ pub fn run(
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        let [width, height] = output;
+        let display_mode = format!("{width}x{height}");
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
+        let cache_mode = if output == fsr_4k::STOCK_OUTPUT { "4k" } else { &display_mode };
+        let ui = victory_loader::resolution::requested_ui_plane((width, height))
+            .map_or_else(String::new, |(w, h)| format!("-ui-{w}x{h}"));
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{cache_mode}-sdr{ui}", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         // VICTORY_FIDELITYFX_HOST=1: the PC upscaler serves the title's own
         // FidelityFX profile too, not only FSR 4K.
-        if std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1")
+        if std::env::var_os("VICTORY_FIDELITYFX_HOST")
+            .or_else(|| std::env::var_os("VICTORY_FSR_HOST"))
+            .is_some_and(|v| v == "1")
             && let Some(dir) = cfg.fidelityfx_dir.as_deref()
         {
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading the PC upscaler from {}", dir.display()))?;
-        }
-        // `VICTORY_FIDELITYFX_FRAMEGEN=1`: the host's FidelityFX serves the
-        // title's upscale for the runtime's frame generation (off without).
-        if victory_hle::modules::fidelityfx::frame_generation_requested() {
+        } else if victory_hle::modules::fidelityfx::frame_generation_requested() {
             match cfg.fidelityfx_dir.as_deref() {
                 Some(dir) => {
                     if let Err(why) = victory_hle::modules::fidelityfx::use_host_dir_for_frame_generation(dir) {
@@ -329,14 +345,17 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
-        // Any output size (VICTORY_NATIVE_1440P, VICTORY_OUTPUT_SIZE,
-        // VICTORY_ASPECT, VICTORY_HUD_LINES; Series X; off without them).
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        let native = unsafe { crate::native_size::apply_asked(image.base(), size, matches!(console, Console::SeriesX)) };
-        // SAFETY: as above.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, native) };
+        unsafe {
+            if let Some([width, height]) = fsr_output {
+                victory_loader::resolution::apply_ui_plane(image.base(), size, (width, height));
+            } else {
+                let native = crate::native_size::apply_asked(image.base(), size, matches!(console, Console::SeriesX));
+                victory_loader::resolution::apply_asked(image.base(), size, native);
+            }
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -376,8 +395,11 @@ pub fn run(
             took.as_millis()
         );
     }
+    let image = Arc::new(image);
+    // SAFETY: the image is kept above the detail guard and the title has not started.
+    let _detail = unsafe { victory_loader::detail::apply_asked(image.base(), image.info().size_of_image as usize) };
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    let main = unsafe { image.clone().spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

@@ -84,3 +84,8 @@ Thumbs.db
 /fix/
 *.log
 vkd3d-proton.cache*
+
+# Local docs for coding agents (not part of the project)
+/agent-docs/
+/CLAUDE.md
+/AGENTS.md

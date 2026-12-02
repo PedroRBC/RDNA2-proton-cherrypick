@@ -278,13 +278,19 @@ fn the_titles_upscaler_runs_on_the_host() {
         );
         out
     };
-    // Exercise FidelityFX Quality at a 4K output resolution.
-    let render = match std::env::var("VICTORY_FSR_TEST_PRESET").as_deref() {
-        Ok("balanced") => [2258u32, 1270],
-        Ok("performance") => [1920, 1080],
-        _ => [2560, 1440],
+    // Exercise FidelityFX Quality at a 4K output resolution (1080p with
+    // VICTORY_FSR_TEST_OUTPUT=1080, Series X's).
+    let output = match std::env::var("VICTORY_FSR_TEST_OUTPUT").as_deref() {
+        Ok("1080") => [1920u32, 1080],
+        _ => [3840, 2160],
     };
-    let output = [3840u32, 2160];
+    let scaled = |ratio: f32| output.map(|v| (v as f32 / ratio) as u32);
+    let render = match std::env::var("VICTORY_FSR_TEST_PRESET").as_deref() {
+        Ok("balanced") => scaled(1.7),
+        Ok("performance") => scaled(2.0),
+        Ok("native") => output,
+        _ => scaled(1.5),
+    };
     let at = |size: [u32; 2], format, flags| make(texture(size[0].into(), size[1], format, flags));
     let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     let color = at(render, DXGI_FORMAT_R16G16B16A16_FLOAT, target);
@@ -400,7 +406,7 @@ fn the_titles_upscaler_runs_on_the_host() {
         width: &mut render_width,
         height: &mut render_height,
     };
-    for (mode, expected) in [(1, [2560, 1440]), (2, [2258, 1270]), (3, [1920, 1080])] {
+    for (mode, expected) in [(1, scaled(1.5)), (2, scaled(1.7)), (3, scaled(2.0))] {
         resolution.quality = mode;
         assert_eq!(query(&mut context, &mut resolution.header), 0);
         assert_eq!([render_width, render_height], expected);
@@ -487,16 +493,21 @@ fn the_titles_upscaler_runs_on_the_host() {
     };
     assert_eq!(query(&mut context, &mut provider.header), 0);
     // SAFETY: a name the DLL keeps.
-    eprintln!("provider {:#x} {:?}", provider.id, unsafe {
+    eprintln!("provider {:#x} {:?} network {:?}", provider.id, unsafe {
         std::ffi::CStr::from_ptr(provider.name)
-    });
+    }, victory_hle::modules::fidelityfx::fsr4_model());
     assert!(
         unsafe { std::ffi::CStr::from_ptr(provider.name) }
             .to_bytes()
             .starts_with(b"4.1.")
     );
-    // Two frames: the first resets the history.
-    for reset in [1, 0] {
+    // Two frames: the first resets the history. VICTORY_FSR_TEST_FRAMES=n
+    // more, to time the network: compare the wall time below with n=0.
+    let frames: usize = std::env::var("VICTORY_FSR_TEST_FRAMES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    for reset in [1, 0].into_iter().chain(std::iter::repeat_n(0, frames)) {
         upscaling.reset = reset;
         assert_eq!(dispatch(&mut context, &mut upscaling.header), 0);
     }
@@ -568,6 +579,7 @@ fn the_titles_upscaler_runs_on_the_host() {
     })
     .unwrap();
     slot::<extern "system" fn(This) -> i32>(list, 0x48)(list);
+    let submitted = std::time::Instant::now();
     slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
     // This build normally submits ahead. The fixture requested the older
@@ -592,6 +604,11 @@ fn the_titles_upscaler_runs_on_the_host() {
         );
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    eprintln!(
+        "render {render:?} output {output:?}: {} frames ran in {:.2} ms",
+        frames + 2,
+        submitted.elapsed().as_secs_f64() * 1e3
+    );
 
     // SAFETY: the list ran (submissions are waited for).
     let pixels = unsafe {

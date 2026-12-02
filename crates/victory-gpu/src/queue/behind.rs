@@ -491,6 +491,7 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+type RepeatedLists = std::sync::Arc<Mutex<Vec<crate::list::Detached>>>;
 
 /// What the title's queues put in the line.
 enum Job {
@@ -501,6 +502,8 @@ enum Job {
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    /// A group from an Execute that names a recording again across a BVH cut.
+    Repeat(RepeatedLists, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
@@ -606,7 +609,10 @@ impl Work for Job {
     }
 
     fn runs(&self) -> bool {
-        matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+        matches!(
+            self,
+            Job::Run(..) | Job::Repeat(..) | Job::Joined(..) | Job::Lists(..)
+        )
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -650,7 +656,13 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
+            Job::Repeat(..)
+            | Job::Joined(..)
+            | Job::Present(..)
+            | Job::Lists(..)
+            | Job::Map(..) => {
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -682,6 +694,7 @@ impl Work for Job {
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
+            Job::Repeat(..) => "the line: a submission reusing recordings",
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
@@ -708,6 +721,21 @@ impl Work for Job {
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
+                }
+                QUEUED.fetch_sub(1, Relaxed);
+            }
+            Job::Repeat(lists, order) => {
+                if let Some(host) = crate::host::host() {
+                    let owned = lists.lock().unwrap_or_else(|e| e.into_inner());
+                    let runs: Vec<_> = order.iter().map(|&i| owned[i].host()).collect();
+                    // Another group can submit these same GPU lists. Its
+                    // preparation must see this group's completed writes.
+                    host.execute(&runs);
+                }
+                if let Some(lists) = std::sync::Arc::into_inner(lists) {
+                    let lists = lists.into_inner().unwrap_or_else(|e| e.into_inner());
+                    let ran: Vec<_> = (0..lists.len()).collect();
+                    crate::list::recycle(lists, &ran);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -896,8 +924,8 @@ fn room(queued: u64) {
 /// What a submission of `lists` is in the line.
 fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let queue = this as usize;
-    // In one piece up to the first list that waits for a memory value; the
-    // rest part by part, each behind its waits.
+    // In one piece up to the first list that needs a boundary. A recording
+    // named on both sides of a BVH cut has to be taken only once.
     let first = lists
         .iter()
         .position(|&l| crate::list::cut_list(l))
@@ -917,6 +945,23 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
         )
     });
     let mut jobs: Vec<Job> = Vec::new();
+    if lists[first..]
+        .iter()
+        .copied()
+        .any(crate::list::bvh_size_cut)
+        && lists
+            .iter()
+            .enumerate()
+            .any(|(i, list)| !list.is_null() && lists[..i].contains(list))
+    {
+        let (taken, groups) = crate::list::detach_repeated_parts(lists, first);
+        let taken = std::sync::Arc::new(Mutex::new(taken));
+        for (waits, order) in groups {
+            jobs.extend(waits.into_iter().map(Job::Value));
+            jobs.push(Job::Repeat(taken.clone(), order));
+        }
+        return jobs;
+    }
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
         jobs.push(Job::Run(queue, taken, order));
@@ -1014,6 +1059,90 @@ mod tests {
     use std::sync::Arc;
 
     type Log = Arc<Mutex<Vec<String>>>;
+
+    #[test]
+    fn a_list_runs_again_after_a_bvh_size_writer_and_its_wait() {
+        use crate::object::{IUNKNOWN, S_OK, slot};
+
+        if crate::host::host().is_none() {
+            eprintln!("no D3D12 device; repeated BVH submissions were not tested");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut queue = null;
+        let desc = super::super::QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 1,
+        };
+        assert_eq!(
+            super::super::create(null, &desc, &IUNKNOWN, &mut queue),
+            S_OK
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gate = AtomicU64::new(0);
+        let mut allocator = null;
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &IUNKNOWN, &mut allocator),
+            S_OK
+        );
+        let record = |name, writes_size| {
+            let mut list = null;
+            assert_eq!(
+                crate::list::create_list(null, 0, 0, allocator, null, &IUNKNOWN, &mut list),
+                S_OK
+            );
+            if writes_size {
+                // WaitX64 moves two slots on with the newer list layout
+                // (a title, or an earlier test, that made an ID3D12Device11).
+                let wait64 = if crate::device::newer() { 0x250 } else { 0x240 };
+                slot::<extern "system" fn(This, u64, u32, u64)>(list, wait64)(
+                    list,
+                    gate.as_ptr() as u64,
+                    3,
+                    1,
+                );
+            } else {
+                slot::<extern "system" fn(This, This)>(list, 0xc8)(list, null);
+            }
+            let back = crate::list::thin::for_external(list).unwrap();
+            let host = crate::list::host_list(back).unwrap();
+            host.bvh_size_written.store(writes_size, Relaxed);
+            let log = Arc::clone(&log);
+            let note = move || log.lock().unwrap().push(name);
+            if writes_size {
+                host.after_gpu(note);
+            } else {
+                host.defer(note);
+            }
+            assert_eq!(
+                slot::<extern "system" fn(This) -> i32>(list, 0x48)(list),
+                S_OK
+            );
+            list
+        };
+        let a = record('A', false);
+        let b = record('B', true);
+        let completion = fence() as This;
+        submit(queue, &[a, b, a]);
+        signal(queue, completion, 1);
+        drain();
+        let before = log.lock().unwrap().clone();
+        let pending = crate::fence::completed(completion);
+        gate.store(1, Relaxed);
+        wake();
+        drain();
+        crate::host::settle_for_fence();
+        let finished = crate::fence::completed(completion);
+        for object in [a, b, allocator, queue, completion] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+        assert_eq!(before, ['A']);
+        assert_eq!(pending, 0);
+        assert_eq!(*log.lock().unwrap(), ['A', 'B', 'A']);
+        assert_eq!(finished, 1);
+    }
 
     /// A job of a test: what it stands at, and what it does.
     enum T {

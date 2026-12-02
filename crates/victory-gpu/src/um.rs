@@ -11,6 +11,8 @@ use crate::inplace::Placed;
 
 mod cpu_reservation;
 pub mod lazy;
+#[path = "pull.rs"]
+pub(crate) mod pull;
 pub(crate) mod residency;
 pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
@@ -387,6 +389,42 @@ pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     Some(found)
 }
 
+fn pull_source(at: usize, len: usize) -> Option<(ID3D12Resource, u64, u64)> {
+    let state = get()?.state();
+    if !holds(at, len) || !covers(at as u64, len as u64) || !lazy::visible_to_card(at, len) {
+        return None;
+    }
+    let chunk = (at - SPACE.0) / STRIDE;
+    let offset = at - (SPACE.0 + chunk * STRIDE);
+    if at + len > piece_end(at as u64) as usize {
+        return None;
+    }
+    let (_, buffer, _) = state.mirrors.get(&chunk)?;
+    Some((buffer.clone(), offset as u64, state.seq))
+}
+
+fn pull_unchanged(at: usize, len: usize, seq: u64) -> bool {
+    let Some(um) = get() else { return false };
+    let state = um.state();
+    if !holds(at, len) || !covers(at as u64, len as u64) {
+        return false;
+    }
+    if state.seq == seq {
+        return true;
+    }
+    // An unmap or remap may have happened while the copy queue was reading.
+    state
+        .changed
+        .front()
+        .is_some_and(|change| change.0 <= seq + 1)
+        && state
+            .changed
+            .iter()
+            .rev()
+            .take_while(|change| change.0 > seq)
+            .all(|&(_, from, n)| from.saturating_add(n) <= at || from >= at + len)
+}
+
 pub(crate) fn mirror_over(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if at < SPACE.0 as u64 || at.saturating_add(len) > SPACE.1 as u64 {
         return None;
@@ -686,7 +724,41 @@ fn load() -> Option<Um> {
         card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
+    if crate::safecopy::card_read_auto()
+        || std::env::var_os("VICTORY_CARD_PULL").is_some_and(|v| v == "auto")
+    {
+        calibrate_reads(&um);
+    }
     Some(um)
+}
+
+fn calibrate_reads(um: &Um) {
+    const BYTES: usize = 2 << 20;
+    let Some((kind, _)) = um.vram else {
+        return;
+    };
+    let Some((memory, window)) = um.memory_of(BYTES as u64, kind) else {
+        return;
+    };
+    // SAFETY: this is our private and readable mapping until it is freed below.
+    let speeds = unsafe {
+        std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
+        crate::safecopy::calibrate(window as *const u8, BYTES)
+    };
+    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+    if let Some([rep, stream]) = speeds {
+        let speed = if crate::safecopy::streaming_card_read() {
+            stream
+        } else {
+            rep
+        };
+        pull::CARD_READ_MB_S.store(speed as u64, Ordering::Relaxed);
+        tracing::info!(
+            rep_movsb_mb_s = rep,
+            streaming_mb_s = stream,
+            "CPU read speed on the card"
+        );
+    }
 }
 
 fn get() -> Option<&'static Um> {
@@ -809,11 +881,15 @@ impl Um {
     fn paging(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+            let mode = residency::mode();
+            if mode == residency::Moves::None {
                 tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
                 return false;
             }
             let moves = self.pages_move();
+            if moves && mode == residency::Moves::Combined {
+                tracing::info!("unified memory: VICTORY_PAGES=wc moves pages only in write-combined pools");
+            }
             if !moves {
                 tracing::warn!(
                     "unified memory: the driver does not move single pages of title memory between the PC's memory and the card (an older RADV than setup.sh builds now): each pool stays where it starts"
@@ -1804,7 +1880,7 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1814,6 +1890,8 @@ pub(crate) fn line() -> Option<String> {
         s[6],
         s[7],
         VRAM_READ.load(Ordering::Relaxed) >> 20,
+        pull::PULLED[0].load(Ordering::Relaxed) >> 20,
+        pull::PULLED[1].load(Ordering::Relaxed) as f64 / 1e6,
         skipped >> 20,
         read >> 20
     ))

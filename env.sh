@@ -45,8 +45,10 @@ fi
 win() { printf 'Z:%s' "${1//\//\\}"; }
 
 patched() {
-  git -C "$1" diff --full-index --ignore-submodules=dirty HEAD
-  git -C "$1" submodule -q foreach --recursive 'git diff --full-index --ignore-submodules=dirty HEAD'
+  local index_flag=--full-index
+  if [ "${2:-}" = legacy ]; then index_flag=--abbrev=7; fi
+  git -C "$1" diff "$index_flag" --ignore-submodules=dirty HEAD
+  git -C "$1" submodule -q foreach --recursive "git diff $index_flag --ignore-submodules=dirty HEAD"
 }
 
 submodule_of() {

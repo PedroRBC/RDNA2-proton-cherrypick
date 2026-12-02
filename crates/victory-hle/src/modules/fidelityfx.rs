@@ -35,6 +35,15 @@ use windows::core::Interface;
 
 use crate::{HleModule, hle_export};
 
+#[path = "fidelityfx_model.rs"]
+mod model;
+pub use model::Model as Fsr4Model;
+
+/// The FSR 4 network the upscaler runs, with `VICTORY_FSR4_MODEL` set.
+pub fn fsr4_model() -> Option<Fsr4Model> {
+    model::active()
+}
+
 /// The PC build's upscaler, which has the five functions itself.
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
@@ -305,6 +314,8 @@ fn load(dir: &Path, any: bool) -> Result<(Host, String), String> {
         ));
     }
     let library = Library(module);
+    // `VICTORY_FSR4_MODEL`: before the version query asks the providers.
+    model::install(module.cast_const().cast());
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
         unsafe { GetProcAddress(module, name.as_ptr().cast()) }
@@ -507,6 +518,7 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
+        model = ?model::active(),
         id = format_args!("{:#x}", version.id),
         render = ?upscale.max_render,
         output = ?upscale.max_output,

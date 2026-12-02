@@ -202,6 +202,7 @@ pub(crate) enum Use {
     /// small title buffers come back.
     Builds {
         back: bool,
+        builder: bool,
     },
 }
 
@@ -269,9 +270,9 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
+    /// Per host view heap: the first slot of its run, and how
     /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32, usize, usize)>,
+    heaps: HashMap<HeapKey, (u32, u32, usize, usize)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -316,6 +317,27 @@ struct Stats {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum HeapKey {
+    Address(usize),
+    Generation(u64),
+}
+
+pub(crate) fn release_heap(generation: u64) {
+    if let Some(memory) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        memory.heaps.remove(&HeapKey::Generation(generation));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_heap_binding(generation: u64) -> bool {
+    MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|memory| memory.heaps.contains_key(&HeapKey::Generation(generation)))
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -1455,6 +1477,48 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
             .is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+const COMPACT_SIZE_BYTES: u64 = size_of::<u64>() as u64;
+
+/// `VICTORY_BVH_SIZE_COPY=1` orders CPU copies of an in-place BVH size.
+fn bvh_size_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn bvh_size_source(address: u64, len: u64) -> bool {
+    bvh_size_copy()
+        && len != 0
+        && crate::shadow::peek(address, len)
+            .is_some_and(|shadow| shadow.in_place() && shadow.overlaps_bvh_size(address, len))
+}
+
+impl Memory {
+    fn note_bvh_size(&self, list: &HostList, address: u64) {
+        let page = address / PAGE;
+        let Some(copy) = self.copy_of(page).and_then(|n| self.copies.get(n)) else {
+            return;
+        };
+        // The directory can also point to a legacy copy that never lands in
+        // title memory. Accept only a writable in-place mapping.
+        // SAFETY: copy_of checked that the page indexes the live directory.
+        if !copy.in_place()
+            || address % PAGE > PAGE - COMPACT_SIZE_BYTES
+            || unsafe { self.entry(page).read() } & MEMORY_READ_ONLY != 0
+        {
+            return;
+        }
+        let Some(shadow) =
+            crate::shadow::find(address, COMPACT_SIZE_BYTES).filter(|shadow| shadow.in_place())
+        else {
+            return;
+        };
+        shadow.note_bvh_size(address);
+        copy.gpu_writes(list, address, COMPACT_SIZE_BYTES);
+        list.bvh_size_written
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -1663,7 +1727,7 @@ pub(crate) fn ready(
         {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
-                && use_ == (Use::Builds { back: true })
+                && matches!(use_, Use::Builds { back: true, .. })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
             {
                 m.small(list, start, len);
@@ -1699,7 +1763,10 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
+    let key = match heap.generation() {
+        0 => HeapKey::Address(std::ptr::from_ref(heap) as usize),
+        generation => HeapKey::Generation(generation),
+    };
     let (base, made, card_made, stretch_made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
@@ -1758,6 +1825,13 @@ pub(crate) fn ready(
     #[cfg(feature = "diagnostics")]
     if use_ == Use::Reads {
         m.dump.walked(addresses);
+    }
+    if matches!(use_, Use::Builds { back: true, builder: true })
+        && bvh_size_copy()
+        && constants.get(2) == Some(&1)
+        && asks_size(written, constants, threads)
+    {
+        m.note_bvh_size(list, written[0]);
     }
     let directory = &m.directory.1;
     Some(Ready {

@@ -60,6 +60,8 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Addresses where the builder stores 64-bit compacted BVH sizes.
+    bvh_sizes: Mutex<std::collections::BTreeSet<u64>>,
     /// Of a copy with two sides ([`by_address`]): `buffer` is the side
     /// shaders see, and this is the rest of the copy.
     card: Option<Card>,
@@ -876,7 +878,29 @@ impl Drop for Shadow {
 }
 
 #[cfg(test)]
-mod piece_tests {}
+mod bvh_size_tests {
+    use super::*;
+
+    #[test]
+    fn bvh_size_copy_recognizes_overlaps_only_in_the_recorded_shadow() {
+        let Some(host) = host() else {
+            eprintln!("no D3D12 device; BVH size shadow lifetime was not tested");
+            return;
+        };
+        let (buffer, data) = host.shared_buffer(64).unwrap();
+        let base = 0x100_0000_0000;
+        let first = Shadow::new(buffer.clone(), data, 0, base, 64);
+        let replacement = Shadow::new(buffer, data, 0, base, 64);
+        first.note_bvh_size(base + 16);
+        first.note_bvh_size(base + 32);
+
+        assert!(first.overlaps_bvh_size(base + 20, 4));
+        assert!(first.overlaps_bvh_size(base + 8, 32));
+        assert!(!first.overlaps_bvh_size(base, 16));
+        assert!(!first.overlaps_bvh_size(base + 24, 8));
+        assert!(!replacement.overlaps_bvh_size(base + 16, 8));
+    }
+}
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
@@ -1288,11 +1312,29 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            bvh_sizes: Mutex::default(),
             card: None,
             window: false,
             changes_only: Default::default(),
             place: None,
         }
+    }
+
+    pub(crate) fn note_bvh_size(&self, address: u64) {
+        self.bvh_sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(address);
+    }
+
+    pub(crate) fn overlaps_bvh_size(&self, address: u64, len: u64) -> bool {
+        let lower = address.saturating_sub(size_of::<u64>() as u64 - 1);
+        self.bvh_sizes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(lower..address + len)
+            .next()
+            .is_some()
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.

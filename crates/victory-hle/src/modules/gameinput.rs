@@ -26,6 +26,9 @@ use crate::{HleExport, HleModule};
 #[cfg(any(windows, test))]
 #[allow(dead_code, unused_imports)] // parts of it only tests use
 mod dualsense;
+#[cfg(any(windows, test))]
+#[allow(dead_code, unused_imports)] // parts of it only tests use
+mod hid;
 
 pub mod binds;
 #[cfg(windows)]
@@ -254,8 +257,47 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
+fn parse_one_pad(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+    parse_one_pad(std::env::var_os("VICTORY_ONE_PAD").as_deref())
+}
+
+/// Whether PR #50's PlayStation + generic HID gamepad backend is enabled
+/// (`VICTORY_HID_PADS=1`; off by default so the fork's existing DualSense path
+/// holds unless opted into).
+fn parse_hid_pads(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(windows)]
+fn hid_pads_on() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| parse_hid_pads(std::env::var_os("VICTORY_HID_PADS").as_deref()));
+    *ON
+}
+
+/// Whether any HID controller is currently active, for UI status (`menu.rs`)
+/// without starting scanner threads.
+#[cfg(windows)]
+pub(super) fn any_hid_pad_connected() -> bool {
+    if hid_pads_on() {
+        hid::any_connected()
+    } else {
+        dualsense::any_connected()
+    }
+}
+
+/// Optional periodic reports for held/combined pads (`VICTORY_PAD_REPORT_MS`,
+/// in milliseconds; 0 or unset disables, capped at 1000 ms; lobomfz#179).
+fn parse_pad_report_us(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1_000)
+        * 1_000
 }
 
 #[repr(C)]
@@ -441,6 +483,8 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    /// Optional periodic reports for gamepad slots, in microseconds (#179).
+    pad_report_us: u64,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -524,6 +568,14 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
+                // VICTORY_PAD_REPORT_MS=8 gives a held, unchanged pad a fresh
+                // report each poll. Off by default; useful under Wine when a
+                // title discards an older reading while a stick is held (#179).
+                pad_report_us: if !cfg!(test) {
+                    parse_pad_report_us(std::env::var("VICTORY_PAD_REPORT_MS").ok().as_deref())
+                } else {
+                    0
+                },
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -704,24 +756,21 @@ impl State {
             }
         }
 
-        let menu_dpad = if *NATIVE && in_menu && !in_map {
-            self.menu_stepper.step(now, mouse.raw)
+        let (map_stick, wheel_pos, menu_dpad) = if *NATIVE {
+            self.step_native_mouse(
+                now,
+                mouse.raw,
+                binds::mouse_options().sensitivity,
+                legendary(),
+                in_menu,
+                in_map,
+                in_wheel,
+            )
         } else {
             self.menu_stepper.clear();
-            0
-        };
-        // The map: the mouse's distance moves the title's map cursor as far, at any frame rate.
-        let map_stick = if *NATIVE && in_menu && in_map && !legendary() {
-            self.map_cursor.step(mouse.raw, binds::mouse_options().sensitivity)
-        } else {
             self.map_cursor.clear();
-            (0.0, 0.0)
-        };
-        let wheel_pos = if *NATIVE && !in_menu && in_wheel {
-            self.wheel_stick.step(mouse.raw, binds::mouse_options().sensitivity)
-        } else {
             self.wheel_stick.clear();
-            (0.0, 0.0)
+            ((0.0, 0.0), (0.0, 0.0), 0)
         };
 
         let motion_only = Mouse {
@@ -732,20 +781,22 @@ impl State {
         };
         let (pad_keys, pad_mouse): (Vec<KeyState>, &Mouse) =
             if *NATIVE { (Vec::new(), &motion_only) } else { (keys.clone(), mouse) };
-        let to_menu = |mut p: PadState| {
-            if *NATIVE && in_menu {
-                if in_map {
-                    (p.left_x, p.left_y) = if legendary() { (p.right_x, p.right_y) } else { map_stick };
-                    p.left_trigger = p.left_trigger.max(map_zoom_triggers.0);
-                    p.right_trigger = p.right_trigger.max(map_zoom_triggers.1);
-                } else {
-                    p.buttons |= menu_dpad;
-                }
-                (p.right_x, p.right_y) = (0.0, 0.0);
-            } else if *NATIVE && in_wheel {
-                (p.right_x, p.right_y) = wheel_pos;
+        let to_menu = |p: PadState| {
+            if *NATIVE {
+                apply_native_context(
+                    p,
+                    legendary(),
+                    in_menu,
+                    in_map,
+                    in_wheel,
+                    map_stick,
+                    map_zoom_triggers,
+                    wheel_pos,
+                    menu_dpad,
+                )
+            } else {
+                p
             }
-            p
         };
         // The keyboard device sees the native-only keys and (native) the mouse buttons + wheel too;
         // the stand-in pad does not.
@@ -785,8 +836,50 @@ impl State {
         events
     }
 
-    /// Records a device's state: a reading when it changed, callbacks when
-    /// the device came or went.
+    /// Steps native-mode mouse helpers, prioritizing the Map screen first,
+    /// then radial wheels (`WheelStick`) even if `in_menu` is also set (#123),
+    /// and finally pause/settings `MenuStepper`.
+    fn step_native_mouse(
+        &mut self,
+        now: u64,
+        raw: (i32, i32),
+        sensitivity: f32,
+        is_legendary: bool,
+        in_menu: bool,
+        in_map: bool,
+        in_wheel: bool,
+    ) -> ((f32, f32), (f32, f32), u32) {
+        if in_menu && in_map {
+            self.wheel_stick.clear();
+            self.menu_stepper.clear();
+            let map_stick = if is_legendary {
+                self.map_cursor.clear();
+                (0.0, 0.0)
+            } else {
+                self.map_cursor.step(raw, sensitivity)
+            };
+            (map_stick, (0.0, 0.0), 0)
+        } else if in_wheel {
+            self.map_cursor.clear();
+            self.menu_stepper.clear();
+            let wheel_pos = self.wheel_stick.step(raw, sensitivity);
+            ((0.0, 0.0), wheel_pos, 0)
+        } else if in_menu {
+            self.map_cursor.clear();
+            self.wheel_stick.clear();
+            let dpad = self.menu_stepper.step(now, raw);
+            ((0.0, 0.0), (0.0, 0.0), dpad)
+        } else {
+            self.map_cursor.clear();
+            self.wheel_stick.clear();
+            self.menu_stepper.clear();
+            ((0.0, 0.0), (0.0, 0.0), 0)
+        }
+    }
+
+    /// Records a device's state: a reading when it changed (or when an opt-in
+    /// periodic gamepad report interval elapsed), callbacks when the device
+    /// came or went.
     fn update(
         &mut self,
         devices: &[Device; DEVICES],
@@ -798,8 +891,18 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        let periodic_due = self.pad_report_us != 0
+            && match (index, &value) {
+                (FALLBACK, Some(Value::Pad(_))) => true,
+                (i, Some(Value::Pad(pad))) if i < PADS => *pad != PadState::default(),
+                _ => false,
+            };
         if let Some(value) = value
-            && (!was || slot.history.back().is_none_or(|r| r.value != value))
+            && (!was
+                || slot.history.back().is_none_or(|r| {
+                    r.value != value
+                        || (periodic_due && now.saturating_sub(r.timestamp) >= self.pad_report_us)
+                }))
         {
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
@@ -829,6 +932,35 @@ impl State {
             );
         }
     }
+}
+
+/// Applies native-mode context overrides (`MapCursor`, `WheelStick`, or
+/// `MenuStepper`) to the stand-in pad, prioritizing radial wheels over generic
+/// `in_menu` when `!in_map` (#123).
+#[allow(clippy::too_many_arguments)]
+fn apply_native_context(
+    mut p: PadState,
+    is_legendary: bool,
+    in_menu: bool,
+    in_map: bool,
+    in_wheel: bool,
+    map_stick: (f32, f32),
+    map_zoom_triggers: (f32, f32),
+    wheel_pos: (f32, f32),
+    menu_dpad: u32,
+) -> PadState {
+    if in_menu && in_map {
+        (p.left_x, p.left_y) = if is_legendary { (p.right_x, p.right_y) } else { map_stick };
+        p.left_trigger = p.left_trigger.max(map_zoom_triggers.0);
+        p.right_trigger = p.right_trigger.max(map_zoom_triggers.1);
+        (p.right_x, p.right_y) = (0.0, 0.0);
+    } else if in_wheel {
+        (p.right_x, p.right_y) = wheel_pos;
+    } else if in_menu {
+        p.buttons |= menu_dpad;
+        (p.right_x, p.right_y) = (0.0, 0.0);
+    }
+    p
 }
 
 #[cfg(windows)]
@@ -1566,6 +1698,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// PlayStation + generic HID gamepads (`VICTORY_HID_PADS=1`, #50).
+        hid: super::hid::Pads,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
@@ -1600,12 +1734,21 @@ mod host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             if slot == 0 {
                 let xinput = std::array::from_fn(|slot| self.xinput(slot));
-                self.pads = super::dualsense::slots(
-                    super::dualsense::mode(),
-                    xinput,
-                    &mut self.hid_slots,
-                    super::dualsense::pads,
-                );
+                self.pads = if super::hid_pads_on() {
+                    super::hid::slots(
+                        super::hid::sony_mode(),
+                        xinput,
+                        &mut self.hid_slots,
+                        || self.hid.connected(),
+                    )
+                } else {
+                    super::dualsense::slots(
+                        super::dualsense::mode(),
+                        xinput,
+                        &mut self.hid_slots,
+                        super::dualsense::pads,
+                    )
+                };
             }
             // Without focus a pad reads as connected and untouched
             // (`VICTORY_PAD_FOCUS=1`, off; from Coasting): no input from a pad
@@ -1720,10 +1863,15 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            // A pad read over HID takes it there (a USB DualSense;
-            // `VICTORY_DUALSENSE_RUMBLE=0`: not).
+            // A pad read over HID takes its rumble over HID (Sony USB/Bluetooth
+            // under `VICTORY_HID_PADS=1`, or USB DualSense otherwise;
+            // `VICTORY_DUALSENSE_RUMBLE=0` disables it).
             if let Some(id) = self.hid_slots[slot] {
-                super::dualsense::set_motors(id, low, high);
+                if super::hid_pads_on() {
+                    self.hid.rumble(id, low, high);
+                } else {
+                    super::dualsense::set_motors(id, low, high);
+                }
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -1984,7 +2132,12 @@ mod host {
                 let pressed = pad.map(|p| p.buttons).unwrap_or(0);
                 line += &format!("[{slot}: {from} {pressed:#06x}] ");
             }
-            line += &format!("hid pads: {}", super::dualsense::pads().len());
+            let hid_count = if super::hid_pads_on() {
+                host.hid.connected().len()
+            } else {
+                super::dualsense::pads().len()
+            };
+            line += &format!("hid pads: {hid_count}");
             if line != last {
                 println!("{:6.1}s {line}", start.elapsed().as_secs_f32());
                 last = line;
@@ -2558,6 +2711,185 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn hid_pads_switch_is_off_by_default_and_enabled_only_by_one() {
+        use std::ffi::OsStr;
+        assert!(!parse_hid_pads(None));
+        assert!(!parse_hid_pads(Some(OsStr::new(""))));
+        assert!(!parse_hid_pads(Some(OsStr::new("0"))));
+        assert!(!parse_hid_pads(Some(OsStr::new("auto"))));
+        assert!(parse_hid_pads(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn one_pad_is_on_by_default_and_disabled_only_by_zero() {
+        use std::ffi::OsStr;
+        assert!(parse_one_pad(None));
+        assert!(parse_one_pad(Some(OsStr::new("1"))));
+        assert!(!parse_one_pad(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn pad_report_ms_parses_off_by_default_and_caps_at_one_second() {
+        assert_eq!(parse_pad_report_us(None), 0);
+        assert_eq!(parse_pad_report_us(Some("")), 0);
+        assert_eq!(parse_pad_report_us(Some("0")), 0);
+        assert_eq!(parse_pad_report_us(Some("8")), 8_000);
+        assert_eq!(parse_pad_report_us(Some(" 16 ")), 16_000);
+        assert_eq!(parse_pad_report_us(Some("5000")), 1_000_000);
+    }
+
+    #[test]
+    fn held_one_pad_gets_periodic_readings_without_changing_its_state() {
+        let (hub, _) = fake_with(true);
+        let initial = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let start = stamp(initial).0 + 1_000_000;
+        release(initial);
+        hub.state().pad_report_us = 8_000;
+        let report = |time, pad| {
+            hub.state().update(
+                &hub.devices,
+                FALLBACK,
+                Some(Value::Pad(pad)),
+                time,
+                &mut Vec::new(),
+            );
+        };
+        let held = PadState {
+            buttons: A,
+            left_y: 1.0,
+            right_x: 0.75,
+            ..Default::default()
+        };
+        report(start, held);
+        let first = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        report(start + 7_999, held);
+        let immediate = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(immediate, first);
+        release(immediate);
+
+        report(start + 8_000, held);
+        let next = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_ne!(next, first);
+        assert_eq!(pad(next), held);
+        assert_eq!(pad(first), held); // A reading already handed out is immutable.
+        let (t1, s1) = stamp(first);
+        let (t2, s2) = stamp(next);
+        assert_eq!(t2, t1 + 8_000);
+        assert_eq!(s2, s1 + 1);
+        let walked = walk(hub, 0x28, first).unwrap();
+        assert_eq!(walked, next);
+        release(walked);
+
+        // Releasing a held input must not wait for the periodic interval.
+        report(start + 8_001, PadState::default());
+        let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(rest), PadState::default());
+        assert_eq!(pad(next), held);
+        for r in [first, next, rest] {
+            release(r);
+        }
+    }
+
+    #[test]
+    fn held_host_slot_gets_periodic_readings_while_idle_slot_stays_quiet() {
+        let (hub, _) = fake_with(false);
+        hub.state().pad_report_us = 8_000;
+        let start = now() + 1_000_000;
+        let held = PadState {
+            right_x: 0.8,
+            ..Default::default()
+        };
+        let report = |slot, time, state| {
+            hub.state().update(
+                &hub.devices,
+                slot,
+                Some(Value::Pad(state)),
+                time,
+                &mut Vec::new(),
+            );
+        };
+        report(0, start, held);
+        report(1, start, PadState::default());
+        let p0_first = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let p1_first = current(hub, GAMEPAD_KIND, 1).unwrap();
+
+        report(0, start + 8_000, held);
+        report(1, start + 9_000, PadState::default());
+        let p0_next = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let p1_next = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_ne!(p0_next, p0_first, "held host slot gets a periodic report");
+        assert_eq!(p1_next, p1_first, "idle host slot does not emit duplicate reports");
+
+        // Null-device current_reading picks slot 0 (newest active), not idle slot 1.
+        type Current = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        let mut any = std::ptr::null();
+        let hr = slot::<Current, _>(&hub.object, 0x20)(
+            &hub.object,
+            GAMEPAD_KIND,
+            std::ptr::null(),
+            &mut any,
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(any.cast::<Reading>(), p0_next);
+        for r in [p0_first, p1_first, p0_next, p1_next, any.cast()] {
+            release(r);
+        }
+    }
+
+    #[test]
+    fn radial_wheel_keeps_wheel_stick_even_while_in_menu_is_set() {
+        let (hub, _) = fake();
+        let mut state = hub.state();
+        let camera_base = PadState {
+            right_x: 0.25,
+            right_y: -0.25,
+            ..Default::default()
+        };
+
+        // Both `in_menu` and `in_wheel` set (without `in_map`): `WheelStick`
+        // drives the right stick instead of falling back to `MenuStepper`.
+        let (map_stick, wheel_pos, dpad) =
+            state.step_native_mouse(10_000, (120, -120), 1.0, false, true, false, true);
+        assert_eq!(map_stick, (0.0, 0.0));
+        assert_eq!(dpad, 0);
+        assert!(wheel_pos.0 > 0.65 && wheel_pos.1 > 0.65);
+        let applied = apply_native_context(
+            camera_base,
+            false,
+            true,
+            false,
+            true,
+            map_stick,
+            (0.0, 0.0),
+            wheel_pos,
+            dpad,
+        );
+        assert_eq!((applied.right_x, applied.right_y), wheel_pos);
+        assert_eq!(applied.buttons, 0);
+
+        // On the Map screen (`in_menu && in_map`), map panning still wins over `in_wheel`.
+        let (map_stick, wheel_pos, dpad) =
+            state.step_native_mouse(20_000, (800, 0), 1.0, false, true, true, true);
+        assert!(map_stick.0 > 0.0);
+        assert_eq!(wheel_pos, (0.0, 0.0));
+        assert_eq!(dpad, 0);
+        let map_applied = apply_native_context(
+            camera_base,
+            false,
+            true,
+            true,
+            true,
+            map_stick,
+            (0.0, 1.0),
+            wheel_pos,
+            dpad,
+        );
+        assert_eq!((map_applied.left_x, map_applied.left_y), map_stick);
+        assert_eq!((map_applied.right_x, map_applied.right_y), (0.0, 0.0));
+        assert_eq!(map_applied.right_trigger, 1.0);
     }
 }
 

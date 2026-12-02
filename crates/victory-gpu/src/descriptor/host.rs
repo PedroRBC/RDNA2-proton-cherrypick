@@ -139,6 +139,8 @@ pub(crate) struct HostHeap {
     pub(crate) materials: crate::material_demand::Demand,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Zero uses the address-based heap tracking.
+    generation: u64,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -211,6 +213,7 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    ahead_slots: Option<std::sync::Arc<Mutex<AheadSlots>>>,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -299,11 +302,18 @@ struct Flip {
     index: u32,
     handle: u64,
     key: u64,
+    ahead_serial: Option<u64>,
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
+}
+
+#[derive(Default)]
+struct AheadSlots {
+    ready: Vec<Flip>,
+    failed: Vec<(u32, u64, u64)>,
 }
 
 /// Slots held back now, until the lists sent before their texture was made
@@ -1650,6 +1660,7 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// views in the retail game) plus [`DYNAMIC`] fits with room to spare, and
 /// the last slot is the null slot every view index at or past it reads.
 const VIEWS: u32 = 1 << 21;
+const PORTABLE_VIEWS: u32 = 1_000_000;
 
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
@@ -1681,12 +1692,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = VIEWS;
-        if !fits(views) {
+        let views = if fits(VIEWS) {
+            VIEWS
+        } else if fits(PORTABLE_VIEWS) {
+            PORTABLE_VIEWS
+        } else {
             crate::host::fail(format_args!(
-                "the host makes no view heap of {views} views: the title's view records are read through one"
-            ));
-        }
+                "the host cannot create a shader-visible heap of {PORTABLE_VIEWS} views"
+            ))
+        };
         tracing::info!(
             views,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
@@ -1707,6 +1721,20 @@ pub(crate) fn probe_view_limit() {
 /// 2^16 ran out in the world ("no free dynamic descriptor slots", run 11;
 /// upstream PR #336 takes 2^18).
 pub(crate) const DYNAMIC: u32 = 1 << 18;
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if self.generation != 0 && !self.sampler {
+            crate::memory::release_heap(self.generation);
+        }
+    }
+}
+
+fn next_heap_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
+}
 
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null` (0:
 /// none): up to four times as many where the host heap has the room. 2^18 ran
@@ -1837,6 +1865,9 @@ impl HostHeap {
             materials: Default::default(),
             buffer_sweep: Mutex::default(),
             heap,
+            generation: crate::switch::on("VICTORY_HEAP_LIFETIME")
+                .then(next_heap_generation)
+                .unwrap_or(0),
             cpu,
             step,
             count,
@@ -1870,6 +1901,7 @@ impl HostHeap {
                 queued: queued.clone(),
                 ..Default::default()
             }),
+            ahead_slots: crate::texture::ahead::safe().then(Default::default),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -1989,6 +2021,10 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 impl HostHeap {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -2196,6 +2232,11 @@ impl HostHeap {
         (
             writes,
             noted(&REMAPPED)
+                || self.ahead_slots.as_ref().is_some_and(|slots| {
+                    let slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+                    !slots.failed.is_empty()
+                        || slots.ready.iter().any(|f| f.after <= crate::host::submissions().1)
+                })
                 || !self
                     .content
                     .lock()
@@ -2318,6 +2359,18 @@ impl HostHeap {
         } else {
             self.written_slots(written.into_iter(), frame)
         };
+        if let Some(slots) = &self.ahead_slots {
+            let failed = std::mem::take(&mut slots.lock().unwrap_or_else(|e| e.into_inner()).failed);
+            if !failed.is_empty() {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for (index, handle, key) in failed {
+                    if key != 0 && record_key(handle) == key && !self.tabled_lately(index, frame) {
+                        textures.changed(index, frame, frame);
+                        ready += 1;
+                    }
+                }
+            }
+        }
         // Slots of textures moved out of a block being emptied ([`moved`]).
         let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
         if !moved.is_empty() {
@@ -2462,7 +2515,7 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true, None) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
@@ -2595,23 +2648,38 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) {
+        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         if !self.show_later(index, handle) {
             return;
         }
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
-        job.then(move || {
+        let slots = self.ahead_slots.clone();
+        let safe = slots.is_some();
+        let serial = job.serial();
+        job.after(move |ok| {
+            if !ok {
+                if let Some(slots) = slots {
+                    slots.lock().unwrap_or_else(|e| e.into_inner())
+                        .failed.push((index, handle, key));
+                }
+                return;
+            }
             let flip = Flip {
-                after: 0,
+                after: if safe { crate::host::submissions().0 } else { 0 },
                 heap,
                 index,
                 handle,
                 key,
+                ahead_serial: safe.then_some(serial),
                 late,
                 asked,
             };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            if let Some(slots) = slots {
+                slots.lock().unwrap_or_else(|e| e.into_inner()).ready.push(flip);
+            } else {
+                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            }
         });
     }
 
@@ -2626,6 +2694,7 @@ impl HostHeap {
                 index,
                 handle,
                 key,
+                ahead_serial: None,
                 late,
                 asked,
             };
@@ -2638,11 +2707,8 @@ impl HostHeap {
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
-        let ready: Vec<Flip> = {
+        let mut ready: Vec<Flip> = {
             let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
-                return 0;
-            }
             let own = std::ptr::from_ref(self) as usize;
             let (ready, wait): (Vec<Flip>, Vec<Flip>) = flips
                 .drain(..)
@@ -2650,6 +2716,18 @@ impl HostHeap {
             *flips = wait;
             ready
         };
+        if let Some(slots) = &self.ahead_slots {
+            let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut ready_ahead, wait): (Vec<_>, Vec<_>) = slots
+                .ready
+                .drain(..)
+                .partition(|flip| flip.after <= finished);
+            slots.ready = wait;
+            ready.append(&mut ready_ahead);
+        }
+        if ready.is_empty() {
+            return 0;
+        }
         {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
@@ -2689,7 +2767,7 @@ impl HostHeap {
                     continue;
                 }
             }
-            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true) {
+            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true, f.ahead_serial) {
                 #[cfg(feature = "diagnostics")]
                 note_before(
                     f.index,
@@ -2734,6 +2812,9 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else if f.ahead_serial.is_some() && let Some(slots) = &self.ahead_slots {
+                slots.lock().unwrap_or_else(|e| e.into_inner())
+                    .failed.push((f.index, f.handle, f.key));
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
@@ -3020,11 +3101,17 @@ impl HostHeap {
         stale
     }
 
+    pub(crate) fn release_for(&self, generation: u64, first: u32, n: u32) {
+        if generation == self.generation {
+            self.release(first, n);
+        }
+    }
+
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
@@ -3174,7 +3261,7 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        let Some(kept) = make_descriptor(&old, self.at(to), None, true) else {
+        let Some(kept) = make_descriptor(&old, self.at(to), None, true, None) else {
             return false;
         };
         self.put(to);
@@ -3555,6 +3642,7 @@ impl HostHeap {
                     index,
                     handle,
                     key,
+                    ahead_serial: None,
                     late,
                     asked: crate::host::now_ms(),
                 };
@@ -3573,7 +3661,7 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_descriptor(&view, self.at(index), self.twin(index), true)
+                make_descriptor(&view, self.at(index), self.twin(index), true, None)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4659,6 +4747,7 @@ fn make_descriptor(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     shared: bool,
+    ahead_serial: Option<u64>,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -4677,7 +4766,11 @@ fn make_descriptor(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            let copy = match ahead_serial {
+                Some(serial) => Some(crate::resource::made_copy(resource).filter(|copy| copy.serial == serial)?),
+                None => crate::resource::host_copy(resource),
+            };
+            if let Some(copy) = copy {
                 let texture = &copy.texture;
                 if shared {
                     crate::host::image_fence::before(texture);
@@ -4823,7 +4916,10 @@ fn make_descriptor(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_descriptor(&view, at, None, shared);
+                return make_descriptor(&view, at, None, shared, ahead_serial);
+            }
+            if ahead_serial.is_some() {
+                return None;
             }
             const BUFFER: u32 = 1;
             let memory = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -5190,7 +5286,12 @@ pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture.this(), crate::resource::first_mip(desc));
+    let first = if crate::texture::has_copy_origin(address, resource) {
+        0
+    } else {
+        crate::resource::first_mip(desc)
+    };
+    crate::resource::want_level(texture.this(), first);
     Some(PlacedView {
         view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
         _lease: texture,
@@ -6453,5 +6554,37 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn a_retired_generation_cannot_return_a_new_heaps_slots() {
+        let Some(mut heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let retired = next_heap_generation();
+        heap.generation = next_heap_generation();
+        let first = heap.dynamic(heap.dynamic).unwrap();
+        heap.release_for(retired, first, 1);
+        assert_eq!(heap.dynamic(1), None);
+        heap.release_for(heap.generation(), first, 1);
+        assert_eq!(heap.dynamic(1), Some(first));
+    }
+
+    #[test]
+    fn a_dropped_view_heap_releases_its_bvh_binding() {
+        use crate::memory::{Use, has_heap_binding, ready};
+
+        let Some(mut heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let generation = next_heap_generation();
+        heap.generation = generation;
+        let list = host().unwrap().new_list().unwrap();
+        ready(&list, &heap, &[], &[], &[], Use::Reads, None).unwrap();
+        assert!(has_heap_binding(generation));
+        drop(heap);
+        assert!(!has_heap_binding(generation));
     }
 }

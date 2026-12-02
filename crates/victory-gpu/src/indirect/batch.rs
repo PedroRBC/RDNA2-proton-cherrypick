@@ -19,19 +19,38 @@ pub(crate) const JOBS: u32 = 256;
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
-/// The source buffers a pass can read.
-pub(crate) const SOURCES: usize = 4;
+/// The maximum source buffers a pass can read.
+pub(crate) const SOURCES: usize = 8;
+
+pub(crate) fn source_count() -> usize {
+    if crate::switch::vesper_perf() {
+        SOURCES
+    } else {
+        4
+    }
+}
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
+#ifdef WIDE_SOURCES
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1)"
+#define SOURCE_MASK 7u
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+ByteAddressBuffer jobs : register(t8);
+#else
 #define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#define SOURCE_MASK 3u
+ByteAddressBuffer jobs : register(t4);
+#endif
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
@@ -47,7 +66,15 @@ uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
+#ifdef WIDE_SOURCES
+    if (source == 3) return src3.Load(at);
+    if (source == 4) return src4.Load(at);
+    if (source == 5) return src5.Load(at);
+    if (source == 6) return src6.Load(at);
+    return src7.Load(at);
+#else
     return src3.Load(at);
+#endif
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -70,7 +97,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+            record[w] = load(job.x & SOURCE_MASK, job.y + w * 4);
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
@@ -256,7 +283,7 @@ impl Table {
     /// `at` is [`TABLE`] bytes of mapped upload memory, 4-byte aligned, that
     /// live until the list that reads them is recorded and is not run
     /// before.
-    pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
+    pub(crate) unsafe fn new<const N: usize>(at: *mut u8, base: u32, sources: [u64; N]) -> Table {
         // SAFETY: the caller's.
         unsafe {
             let header = at.cast::<u32>();
@@ -267,7 +294,7 @@ impl Table {
         let mut table = Table::default();
         table.at = at as usize;
         table.base = base;
-        table.sources = sources;
+        table.sources[..N].copy_from_slice(&sources);
         table
     }
 
@@ -276,6 +303,9 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        if id == 0 {
+            return None;
+        }
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
@@ -331,12 +361,12 @@ impl Table {
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
 #[cfg(test)]
-pub(super) fn record(
+pub(super) fn record<const N: usize>(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
-    sources: [u64; SOURCES],
+    sources: [u64; N],
     jobs: u64,
 ) {
     record_sized(
@@ -345,7 +375,7 @@ pub(super) fn record(
         dst.0,
         Around::States(dst.1),
         budget,
-        sources,
+        &sources,
         jobs,
         None,
     )
@@ -358,7 +388,7 @@ pub(super) fn record_sized(
     dst: &ID3D12Resource,
     around: Around,
     budget: u64,
-    sources: [u64; SOURCES],
+    sources: &[u64],
     jobs: u64,
     dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
 ) {
@@ -378,12 +408,13 @@ pub(super) fn record_sized(
         }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
-        for (i, source) in sources.into_iter().enumerate() {
+        for (i, &source) in sources.iter().enumerate() {
             l.SetComputeRootShaderResourceView(i as u32, source);
         }
-        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        let jobs_param = sources.len() as u32;
+        l.SetComputeRootShaderResourceView(jobs_param, jobs);
+        l.SetComputeRootUnorderedAccessView(jobs_param + 1, dst.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(jobs_param + 2, budget);
         if let Some((signature, table, offset)) = dispatch {
             l.ExecuteIndirect(signature, 1, table, offset + 4, None::<&ID3D12Resource>, 0);
         } else {

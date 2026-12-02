@@ -132,8 +132,8 @@ pub use lower::{
     set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
-    node_probe_node,
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_FOUND, NODE_PROBE_RESULT,
+    node_probe, node_probe_matches, node_probe_node, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -212,22 +212,50 @@ pub fn rt_miss() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked: `127` is every pass with it), 128 reads reused
+///   across blocks and hoisted out of loops (`VICTORY_HOIST_LOADS=1`), 256 raw
+///   SRV reads reused across dominated blocks with no effect between them
+///   (`VICTORY_DOM_LOADS=1`; `319` is the usual passes with it), 512 reads
+///   of title memory's page directory taken as values, reused past stores
+///   (`VICTORY_IMMUTABLE_LOADS=1`; `575` is the usual passes with it).
+///
+/// `VICTORY_BVH_CARD_SPAN=1` adds [`bitcode::opt::CARD_SPAN`] (not a clean-up
+/// pass, and outside what `VICTORY_SHADER_OPT` can name): the card's node
+/// test ([`set_host_bvh`]) checks both halves of a 32-bit box node against
+/// what is on the card and what the descriptor spans, and gives a triangle
+/// that is not there the inline test's miss.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
-        let passes = parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref());
+        let mut passes =
+            parse_shader_opt(crate::envs::var("VICTORY_SHADER_OPT").ok().as_deref());
         // `VICTORY_HOIST_LOADS=1` (off): reads reused across blocks and
         // loop-invariant work before the loop, in modules that write no memory
         // (`bitcode::opt::HOIST`; klbf-lab, portB).
         if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
-            passes | bitcode::opt::HOIST
-        } else {
-            passes
+            passes |= bitcode::opt::HOIST;
         }
+        // `VICTORY_DOM_LOADS=1` (off): raw SRV reads reused across dominated
+        // blocks (`bitcode::opt::DOM_LOADS`; lucalocastro fd19a206).
+        if crate::envs::var_os("VICTORY_DOM_LOADS").is_some_and(|v| v == "1") {
+            passes |= bitcode::opt::DOM_LOADS;
+        }
+        // `VICTORY_IMMUTABLE_LOADS=1` (off): page directory reads reused past
+        // stores (`bitcode::opt::IMMUTABLE`; lobomfz#166, directory half).
+        if crate::envs::var_os("VICTORY_IMMUTABLE_LOADS").is_some_and(|v| v == "1") {
+            passes |= bitcode::opt::IMMUTABLE;
+        }
+        // `VICTORY_BVH_CARD_SPAN=1` (off): the card's node test checks a whole
+        // 32-bit box node and misses a missing triangle as the inline test
+        // does (`bitcode::opt::CARD_SPAN`; lucalocastro 2039e43b). Here so the
+        // shader cache keys on it with no key of its own.
+        if crate::envs::var_os("VICTORY_BVH_CARD_SPAN").is_some_and(|v| v == "1") {
+            passes |= bitcode::opt::CARD_SPAN;
+        }
+        passes
     })
 }
 
@@ -1317,9 +1345,20 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST);
-        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("255")), 255);
+        assert_eq!(
+            parse_shader_opt(Some("319")),
+            usual | super::bitcode::opt::DOM_LOADS
+        );
+        assert_eq!(
+            parse_shader_opt(Some("575")),
+            usual | super::bitcode::opt::IMMUTABLE
+        );
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+        // The card's node test is not a clean-up pass: only its own switch.
+        assert_eq!(all & super::bitcode::opt::CARD_SPAN, 0);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 

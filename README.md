@@ -54,13 +54,13 @@ No game files in here. Bring your own dump.
 | Runtime | Proton-CachyOS 11.0 (slr), Mesa 26.3.1 with xmem's RADV patch |
 | Output | 1920×1080 |
 
-Series X at 1920×1080, frame generation off. Each figure is the mean
-of the game's frame-rate samples from 20 to 55 s after the world loads,
-all on 2026-11-30.
+Series X renders at 1280×720 and presents at 1920×1080 with frame generation
+off. Each figure is the mean of the game's frame-rate samples from 20 to
+55 s after the world loads, all on 2026-11-30.
 
 | Build | FPS | Runs |
 |---|---|---|
-| **This fork, ray tracing on** (run.sh default, `322722ad`) | **21.2** | 2 |
+| **This fork, ray tracing on** (`52c14e6c` with `VICTORY_PAGES_SEEN=0`, the default since `322722ad`) | **21.2** | 2 |
 | **This fork, ray tracing off** | **24.7** | 1 |
 | With #40's seen pages on (`VICTORY_PAGES_SEEN=1`, `52c14e6c`) | 18.0 | 3 |
 | Before #40 (`d8f8706e`) | 20.7 | 2 |
@@ -114,9 +114,19 @@ interrupt it. Saves, caches, logs and your keys stay in `local/`.
 
 ### Launcher options
 
-Put these after the mode or in `run.conf`. The ones marked *env* are read
-before `run.conf`, so they go in front of the command:
-`FFX_FG=1 ./run.sh play`.
+Put these after the mode or in `run.conf`. The options marked *env* go
+before the command.
+
+For native 1920×1080 with FidelityFX frame generation on Series X, use
+the FidelityFX renderer with PC SDK 2.4.0 DLLs.
+
+```sh
+FFX_FG=1 ./run.sh play NATIVE=1 VICTORY_UPSCALER=7
+```
+
+Set `FFX_DIR` before the command if the DLLs are outside `deps/ffx`.
+The render scale for this FidelityFX profile comes from the title, so leave
+`VICTORY_FFX_SCALE` unset. F3 reports the state of the integrated generator.
 
 | Option | Effect |
 |---|---|
@@ -135,6 +145,8 @@ before `run.conf`, so they go in front of the command:
 | `INPUT=legendary` / `INPUT=coasting` | Earlier input modes, kept for comparison |
 | `LEAVE_OUT=1` / `all` | Skip decal defrag and heat haze (`all`: water lighting too); about +1.5 fps |
 | `FFX_FG=1` *(env)* | FSR 3 frame generation in the runtime; DLLs in `deps/ffx` or `FFX_DIR` |
+| `FSR4=navi2` | The title's upscale on the PC FSR 4.1.2 (`./setup.sh fsr4`, or OptiScaler 0.9.5's `amd_fidelityfx_upscaler_dx12.dll`, the same file, in `deps/fsr4`) with its INT8 network for RDNA 2: the scene at 1280×720 for 1920×1080, or FSR 4 anti-aliasing at 1080p with `NATIVE=1`. `int8` is the RDNA 3 network (the SDK's own pick on RDNA 2), `lite` the small one (0.76 ms against 1.22 ms a frame at 1080p on an RX 6700 XT), `sdk` the SDK's choice. Sets `VICTORY_FSR4_MODEL` |
+| `VICTORY_FFX_SCALE=0.5` | With `FSR4`, FidelityFX's render scale (0.5 to 1.0) at any output; without it the title's own FSR 4 takes only 1280×720 for 1920×1080 |
 | `FG=1` *(env)* | Lets the lsfg-vk layer run (it needs its own profile for `victory.exe`) |
 | `EARLY_EXTRA=1` *(env)* | Also start BigCheese's early pipeline list at creation |
 | `MUTE=1` | No sound |
@@ -183,6 +195,10 @@ They are all off unless noted. Put them in `run.conf` or after the mode.
 | `VICTORY_LATE_MOST=<n>` | Host lists in flight before a submission waits for them (256; 64 to 1024). `run.sh` sets 512 |
 | `VICTORY_TITLE_VRAM_MB=<MB>` | The title's room in VRAM (by default the CPU-visible VRAM minus 12 GiB, at least 1 GiB: 1 GiB on a 12 GB card). `run.sh` sets 4096: 18.4 → 21.0 fps with 512 lists on Series X |
 | `VICTORY_KEEP_GPU_WRITTEN=0` | Uploads may land over texture levels the GPU copied into: the old confetti on faces, tattoos and shirts ([#47](https://github.com/lobomfz/VIctory-xmem/pull/47); on by default) |
+| `VICTORY_TEXTURE_UPLOAD_SAFE=1` | Publish ahead uploads after the copy fence completes and retry failed uploads through the normal texture pass. Validate every mip before updating staging. Off by default |
+| `VICTORY_HEAP_LIFETIME=1` | Track view heap generations when returning descriptor slots and release each heap's BVH bindings at destruction. Off by default |
+| `VICTORY_BVH_SIZE_COPY=1` | Order CPU copies of compacted BVH sizes after the builder writes them into unified title memory. Requires the BVH builder and in-place memory. Off by default |
+| `VICTORY_BURY_ASIDE=1` | Release retired D3D12 objects on a worker thread after the submission retirement delay. Off by default |
 | `VICTORY_CODE_TABLE_END=1`, `VICTORY_BVH_CLUSTER=1` | Smaller constant tables in some compute shaders (dfm); ray-tracing nodes read once, in the lanes that test them (ReVIctory). No gain measured here. Changes the shader cache key |
 
 With `VICTORY_PAGES_SEEN=1`, the page mover also moves GPU-read pages the

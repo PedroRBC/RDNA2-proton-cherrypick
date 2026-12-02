@@ -99,7 +99,7 @@ fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{pads, set_motors};
+pub(super) use host::{any_connected, pads, set_motors};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -233,6 +233,12 @@ mod host {
     /// its address: not opened again on every scan (two feature reports
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
+
+    /// Whether any already-open PlayStation HID pad is currently reporting,
+    /// without starting the scanner thread.
+    pub(in super::super) fn any_connected() -> bool {
+        lock().iter().any(|pad| pad.state.is_some())
+    }
 
     /// The open pads' latest states with their connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;

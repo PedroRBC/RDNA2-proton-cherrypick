@@ -1,0 +1,175 @@
+# Every setting the in-game menu (F1; VICTORY_MENU=0 turns it off) lists.
+# Add a switch here and it shows up in the menu.
+#
+# Format: comment lines above a NAME=default line are its description.
+# "# folder: NAME" starts a menu folder; "# label: NAME" sets a short title;
+# "# choices: a|b|c" lists the values the menu cycles through (default 0|1);
+# "# live: 1" marks a setting that applies at once without restarting;
+# the value after "=" is what applies when nothing sets it, shown by the menu
+# (it is not applied from here; empty: unset).
+# Your own values go in run.conf (or on the command line); the menu saves its
+# overrides to local/victory-settings.txt.
+
+# folder: GRAPHICS
+
+# Output aspect ratio on Series X (turns the output size patch on).
+# label: ASPECT RATIO
+# choices: 16:9|21:9|4:3
+VICTORY_ASPECT=
+
+# Output line count for the Series X HUD layout (1440 draws a larger HUD,
+# 2160 keeps the normal 4K layout).
+# label: HUD SIZE
+# choices: 1440|2160
+VICTORY_HUD_LINES=
+
+# Console profile.
+# label: CONSOLE PROFILE
+# choices: series-x|series-s
+CONSOLE=series-x
+
+# Output resolution (with FSR 4: 3840x2160 unless set).
+# label: OUTPUT RESOLUTION
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_OUTPUT=
+
+# Borderless full screen window.
+# label: BORDERLESS FULLSCREEN
+VICTORY_FULLSCREEN=
+
+# Full screen window size, if not the screen resolution.
+# label: FULLSCREEN SIZE
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_FULLSCREEN_RES=
+
+# With full screen: black bars on a screen that is not 16:9 (ultrawide), uses
+# a little more VRAM.
+# label: ULTRAWIDE BLACK BARS
+VICTORY_PILLARBOX=
+
+# Separate 3840x2160 interface plane (0: off at 1080p, 1: on at 720p too).
+# label: 4K INTERFACE PLANE
+VICTORY_UI_PLANE=
+
+# FSR 4 upscaling to the output size (needs ./setup.sh fsr4 on Series X).
+# label: FSR 4 PRESET
+# choices: nativeaa|quality|balanced|performance
+VICTORY_FSR_4K=
+
+# Host FidelityFX DLL serves the title upscaling on any profile.
+# label: HOST FSR UPSCALER
+VICTORY_FSR_HOST=
+
+# Runtime AMD frame generation from depth and motion vectors.
+# label: AMD FRAME GENERATION
+VICTORY_FIDELITYFX_FRAMEGEN=
+
+# folder: DETAIL AND SHADERS
+
+# Ray tracing BVH builder (0: ray tracing off).
+# label: RAY TRACING (BVH)
+VICTORY_BVH_BUILDER=1
+
+# Ray tracing with hardware BVH node intersection (0: software).
+# label: HARDWARE BVH TEST
+VICTORY_BVH_HARDWARE=
+
+# How far detailed models reach: 1.0 is 1000 m, 0.1 is 145 m. Lower: fewer
+# draws, more pop-in. Unset: the title default.
+# label: WORLD LOD SCALE
+# choices: 1.0|0.75|0.5|0.35|0.25|0.1
+VICTORY_LOD_SCALE=
+
+# Small object culling threshold (the title default is 1.0). Higher: small
+# objects disappear sooner.
+# label: SMALL OBJECT CULL
+# choices: 1.0|2.0|2.5|3.5|5.0|8.0|16.0
+VICTORY_SMALL_CULL=
+
+# Simpler distant vehicles (the title default is 0.0). Higher: simpler sooner.
+# label: VEHICLE LOD BIAS
+# choices: -2.0|-1.0|0.0|0.5|1.5|2.5|4.0
+VICTORY_VEHICLE_LOD_BIAS=
+
+# Guard pixel quad reads from inactive lanes (2: also pixel swizzle reads).
+# Changing this prepares pipelines again.
+# label: PIXEL QUAD GUARD
+# choices: 1|2
+VICTORY_QUAD_GUARD=
+
+# folder: MEMORY AND PAGING
+
+# MiB of system RAM kept free for the OS (under 12 GiB game cap may stutter).
+# label: RAM KEPT FREE (MIB)
+# choices: 2048|4096|8192|12288
+KEEP_FREE=8192
+
+# Title memory paging between RAM and VRAM (0: pools stay where they start).
+# label: TITLE MEMORY PAGING
+VICTORY_PAGES=
+
+# Time between paging passes in milliseconds.
+# label: PAGING INTERVAL (MS)
+# choices: 200|400|800
+VICTORY_PAGE_PASS_MS=400
+
+# Paging pass migration budget in MiB.
+# label: PAGING BUDGET (MIB)
+# choices: 16|32|64|128
+VICTORY_PAGE_MOVE_MB=32
+
+# Adapt paging budget from migration time and present intervals.
+# label: ADAPTIVE PAGING
+VICTORY_PAGE_ADAPTIVE=
+
+# Move active textures out of blocks being drained under VRAM pressure.
+# label: DRAIN TEXTURE BLOCKS
+VICTORY_POOL_MOVE=
+
+# Copy title memory on the card back via D3D12 copy queue (1: always, auto:
+# when CPU read is slow).
+# label: CARD COPY READBACK
+# choices: 0|1|auto
+VICTORY_CARD_PULL=
+
+# Also promote pages the GPU only read cold, never hot.
+# label: PROMOTE SEEN PAGES
+VICTORY_PAGES_SEEN=
+
+# Preserve GPU-written texture mips across deferred title uploads (0: off).
+# label: KEEP GPU WRITTEN MIPS
+VICTORY_KEEP_GPU_WRITTEN=1
+
+# folder: HUD AND SYSTEM
+
+# Performance HUD (F3 hides, Shift+F3 cycles modes). Changes apply at once.
+# label: STATS PANEL (F3)
+# choices: full|compact|fps|off
+# live: 1
+VICTORY_PANEL=full
+
+# How much VIctory logs to stderr and the run log (quieter formats less text).
+# label: LOG LEVEL
+# choices: info|warn|error|off
+VICTORY_LOG=info
+
+# Skip one-time intro movies (1) or looping menu background videos too (all).
+# label: SKIP MOVIES
+# choices: 1|all
+VICTORY_SKIP_BINK=
+
+# Prepare known pipelines before starting the game (0: compile at first use).
+# label: WARM PIPELINES
+VICTORY_WARM=
+
+# Disable SDL udev hotplug inside the Wine namespace so pads plugged in work.
+# label: PAD HOTPLUG FIX
+VICTORY_PAD_HOTPLUG=
+
+# Silence Wine, vkd3d-proton and DXVK driver log lines unless VERBOSE=1.
+# label: QUIET DRIVER LOGS
+VICTORY_QUIET_DRIVERS=
+
+# Mute game audio in the launcher.
+# label: MUTE AUDIO
+MUTE=

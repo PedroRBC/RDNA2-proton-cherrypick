@@ -66,6 +66,16 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
         }
         return;
     }
+    // The settings menu is open: the title gets no keys. Keys held when it
+    // opened are let go once.
+    static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let menu_open = victory_core::menu::is_open();
+    if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
+        clear_held_for_overlay();
+    }
+    if menu_open {
+        return;
+    }
     // SAFETY: on the title's thread, with the title's handler and object.
     unsafe { translate(me, &e) };
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
@@ -318,9 +328,19 @@ fn watch_menus(base: usize) {
     let mut rad_prev_ptr = 0usize;
     let mut rad_tab_ptr = 0usize;
     let mut was_veh = false;
+    let mut was_settings_open = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running { 16 } else { 50 }));
+        let settings_open = victory_core::menu::is_open();
+        if settings_open {
+            if !was_settings_open {
+                clear_held_for_overlay();
+            }
+            was_settings_open = true;
+            continue;
+        }
+        was_settings_open = false;
         let now = std::time::Instant::now();
         if ramp_running {
             let next_lx = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
@@ -473,6 +493,16 @@ fn release_all_held() {
     for k in keys {
         apply_release(&mut held, k, |src, kind, val| send_pad_event(object, handler, src, kind, val));
     }
+}
+
+/// Clears modifiers, steering ramps, wheel holds and held pad sources when an overlay opens.
+fn clear_held_for_overlay() {
+    MODS_DOWN.store(0, Ordering::Relaxed);
+    WALKING.store(false, Ordering::Relaxed);
+    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    IN_WHEEL.store(false, Ordering::Relaxed);
+    STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+    release_all_held();
 }
 
 /// Re-evaluates held keys when play context changes (e.g. holding W while getting into a car).

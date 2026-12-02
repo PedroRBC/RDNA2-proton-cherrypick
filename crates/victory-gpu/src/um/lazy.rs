@@ -285,6 +285,23 @@ pub(crate) fn pending(at: usize) -> bool {
     state(at) == Kind::Pending
 }
 
+/// Readback must see existing GPU mappings without requesting new ones.
+pub(super) fn visible_to_card(at: usize, len: usize) -> bool {
+    if !touches(at, len) {
+        return true;
+    }
+    let hide_unseen = hidden() != 0;
+    pages(at, len).all(|page| {
+        let e = TABLE[page].load(Ordering::Acquire);
+        e & BUSY == 0
+            && match kind(e) {
+                Kind::Plain => true,
+                Kind::Hole => false,
+                Kind::Real | Kind::Pending => !hide_unseen || e & SEEN != 0,
+            }
+    })
+}
+
 /// For a page never touched by the CPU at this address (pending and not
 /// retired), whether the card has already been shown it (`SEEN`); `None` if
 /// the CPU touched or retired it, or it is not lazily bound.

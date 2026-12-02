@@ -100,6 +100,25 @@ pub(crate) struct ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
+    pub(crate) fn words(&self) -> [u32; 14] {
+        [
+            self.dimension,
+            0,
+            self.alignment as u32,
+            (self.alignment >> 32) as u32,
+            self.width as u32,
+            (self.width >> 32) as u32,
+            self.height,
+            u32::from(self.depth_or_array_size) | u32::from(self.mip_levels) << 16,
+            self.format,
+            self.sample_count,
+            self.sample_quality,
+            self.layout,
+            self.flags,
+            0,
+        ]
+    }
+
     pub(crate) fn shape(&self) -> [u32; 4] {
         [
             self.width as u32,
@@ -441,10 +460,16 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 4] =
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
-    if this.is_null() {
+    if this.is_null() || (crate::switch::vesper_perf() && !may_have_twin(&resource(this).desc)) {
         return None;
     }
-    hosted(this, true).and_then(|made| made.1)
+    hosted(this, true)?.1
+}
+
+#[cfg(windows)]
+fn may_have_twin(desc: &ResourceDesc) -> bool {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    desc.dimension != BUFFER && desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -452,13 +477,10 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
+    let twin = twin(this)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -467,11 +489,7 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = twin(this)?;
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
@@ -492,12 +510,11 @@ fn twin_texture(
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
-    const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
     // R32 and R16 typeless: the families of the depth formats of one plane.
     const ONE_PLANE: [u32; 2] = [39, 53];
-    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+    if !may_have_twin(desc) {
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1438,6 +1455,9 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
+        return;
+    }
+    if crate::texture::host_wrote(this as usize) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -3044,6 +3064,29 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A GPU write needs a whole copy before it records any commands. Once the
+/// GPU owns any mip, growing from title memory would lose written texels.
+#[cfg(windows)]
+pub(crate) fn whole_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if placed_copied() || crate::texture::keep_gpu_written() {
+        want_level(this, 0);
+    }
+    host_copy(this)
+}
+
+/// Translate the title's mip, array slice and plane to the host copy's layout.
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, copy: &HostTexture, sub: u32) -> Option<u32> {
+    let d = &resource(this).desc;
+    // A resource with implicit mip levels keeps the original indexing, too.
+    if copy.base == 0 {
+        return Some(sub);
+    }
+    let mips = u32::from(d.mip_levels).max(1);
+    let mip = (sub % mips).checked_sub(copy.base)?;
+    Some((sub / mips) * (mips - copy.base) + mip)
+}
+
 #[cfg(windows)]
 pub(crate) fn in_existing_heap(
     v: crate::descriptor::View,
@@ -3729,6 +3772,72 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
     Some(Placed::retain(*found as This))
 }
 
+/// Whether a copy into a title texture also goes into the textures of the
+/// views placed over it before (`VICTORY_PLACED_COPIED=1`; off by default).
+///
+/// The title's decoration bake copies its result (a character's make-up,
+/// stubble, tattoos, the prints on its clothes) into a block-compressed
+/// texture and samples it through a view placed at the same address, often
+/// in another block format (a BC3 texture written, a BC7 view sampled). On
+/// the console those are the same bytes. Here the view has a texture of its
+/// own ([`texture_at`]), filled from title memory, which the copy never
+/// reaches: the face or the garment showed zeros, or whatever lay in that
+/// memory before, where the bake's result belongs.
+///
+/// With the switch each copy into a title texture is made into the textures
+/// of the views placed over it that are laid out alike ([`placed_twins`],
+/// `crate::texture::twin_copy`); later views are seeded at first use.
+/// GPU-written levels keep their contents, and affected slots are remade once the copy has
+/// run. After trustno1-coder/VIctory-NVIDIA `e530c003`
+/// (aventureroestelar-source, from ScarlettPort) and `523485ba` (mikey: the
+/// twin's own level); the copy goes through a buffer, since the host copies
+/// between two block formats in no other way.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"))
+}
+
+/// The levels of a view's texture with description words `view` if it is
+/// laid out as the texture with words `written` at the same address, so
+/// that a copy into a level of that one is a copy into the same level of
+/// this one: the same dimension, width, height and layers, elements or
+/// blocks of the same size, and no more levels. `None` if not.
+pub(crate) fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
+    let block = |f: u32| element(pc_format(f));
+    let levels = view[7] >> 16;
+    (view[0] == written[0]
+        && (view[4], view[5], view[6]) == (written[4], written[5], written[6])
+        && view[7] & 0xFFFF == written[7] & 0xFFFF
+        && (1..=written[7] >> 16).contains(&levels)
+        && block(view[8]).is_some()
+        && block(view[8]) == block(written[8]))
+    .then_some(levels)
+}
+
+/// The textures [`texture_at`] made for views placed where title texture
+/// `this` lies, laid out alike ([`twin_levels`]), each with its levels:
+/// what a copy into `this` is made into as well ([`placed_copied`]; none
+/// without the switch).
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(Placed, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    let words = d.words();
+    let address = at as u64;
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&(_, &r)| r != this as usize)
+        .filter_map(|((_, k), &r)| {
+            twin_levels(k, &words).map(|levels| (Placed::retain(r as This), levels))
+        })
+        .collect()
+}
+
 /// From which level on the title texture's host copy was filled, and from
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -4000,6 +4109,12 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    mod native_triangle {
+        use super::*;
+        include!("resource/native_triangle_test.rs");
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
@@ -4758,6 +4873,46 @@ mod tests {
         fill(streamed, 0x33);
         submit(reads(streamed));
         assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
+
+        if placed_copied() {
+            let words = [3, 0, 0, 0, 8, 0, 8, (1 << 16) | 1, RGBA8, 1, 0, 0, 0, 0];
+            let (at, desc) = texture_memory(baked).unwrap();
+            let mut unsubmitted = null;
+            assert_eq!(
+                create_at_address(
+                    null, at as u64, &desc, 0, null.cast(), iid, &mut unsubmitted
+                ),
+                S_OK
+            );
+            // A different texture at the same title address records a copy.
+            // Its list never runs, so it cannot hide the submitted origin.
+            let abandoned = copies(unsubmitted, &[0]);
+            let view = texture_at(at as u64, &words).unwrap();
+            submit(reads(view.this()));
+            assert_eq!(held(read_into, 0), COPIED, "the submitted origin was hidden");
+            let release = |this| slot::<extern "system" fn(This) -> u32>(this, 0x10)(this);
+            release(abandoned);
+            release(unsubmitted);
+
+            let same_list_origin = committed(&texture(8, 8, RGBA8, 2));
+            let (at, _) = texture_memory(same_list_origin).unwrap();
+            const SAME_LIST: u8 = 0xbb;
+            // SAFETY: the same live buffer of 2048 bytes used by earlier copies.
+            unsafe { data.write_bytes(SAME_LIST, 2048) };
+            let run = new_list();
+            let from = Location {
+                resource: source,
+                kind: 1,
+                footprint: rows(8),
+            };
+            copy(run, &level(same_list_origin, 0), &from);
+            crate::list::thin::for_external(run).unwrap();
+            let view = texture_at(at as u64, &words).unwrap();
+            copy(run, &level(read_into, 0), &level(view.this(), 0));
+            close(run);
+            submit(run);
+            assert_eq!(held(read_into, 0), SAME_LIST, "the view was read in the copy list");
+        }
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets
